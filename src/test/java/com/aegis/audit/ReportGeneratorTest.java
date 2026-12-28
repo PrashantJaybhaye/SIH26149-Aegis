@@ -17,9 +17,9 @@ class ReportGeneratorTest {
 
     @Test
     @DisplayName("Should generate valid PDF sanitization certificate even with Unicode text")
-    void testGenerateSanitizationCertificate(@TempDir Path tempDir) {
+    void testGenerateSanitizationCertificate(@TempDir Path tempDir) throws Exception {
         StorageDevice dev = new StorageDevice(
-                "\\\\.\\PhysicalDrive1", "SanDisk – Ultra • Pro", "SN-12345",
+                "fixture.raw", "Synthetic Image – Ultra • Pro", "SN-12345",
                 32_000_000_000L, 512, "USB", false
         );
         File pdf = ReportGenerator.generateSanitizationCertificate(
@@ -28,12 +28,19 @@ class ReportGeneratorTest {
         );
         assertNotNull(pdf);
         assertTrue(pdf.exists());
-        assertTrue(pdf.length() > 500, "Generated PDF certificate should be non-empty");
+        assertTrue(pdf.length() > 500, "Generated PDF should be non-empty");
+        String text = readPdf(pdf);
+        assertTrue(text.contains("DISK IMAGE OVERWRITE REPORT"));
+        assertTrue(text.contains("0.0000 bits/byte (measured)"));
+        assertTrue(text.contains("does not certify compliance"));
+        File noReading = ReportGenerator.generateSanitizationCertificate(dev,
+                SanitizationStandard.RANDOM_FILL, "operation-id", tempDir.toFile());
+        assertTrue(readPdf(noReading).contains("Not recorded"));
     }
 
     @Test
     @DisplayName("Should generate valid PDF evidence recovery certificate")
-    void testGenerateRecoveryCertificate(@TempDir Path tempDir) {
+    void testGenerateRecoveryCertificate(@TempDir Path tempDir) throws Exception {
         StorageDevice dev = new StorageDevice(
                 "evidence.raw", "Mock Disk", "SN-999", 10_485_760L, 512, "Synthetic", false
         );
@@ -47,5 +54,24 @@ class ReportGeneratorTest {
         assertNotNull(pdf);
         assertTrue(pdf.exists());
         assertTrue(pdf.length() > 500);
+        String text = readPdf(pdf);
+        assertTrue(text.contains("FILE RECOVERY REPORT"));
+        assertTrue(text.contains("Raw sector signature matching"));
+        assertTrue(text.contains("do not prove a file was deleted or is complete"));
+        assertFalse(text.contains("immutable"));
+    }
+
+    @Test
+    void doesNotIssueImageReportForPhysicalDrive(@TempDir Path tempDir) {
+        StorageDevice dev = new StorageDevice("\\\\.\\PhysicalDrive1", "Synthetic", null, 512, 512, "USB", false);
+        assertNull(ReportGenerator.generateSanitizationCertificate(dev,
+                SanitizationStandard.NIST_800_88_CLEAR, "operation", tempDir.toFile()));
+    }
+
+    private static String readPdf(File file) throws Exception {
+        assertNotNull(file);
+        try (var doc = org.apache.pdfbox.Loader.loadPDF(file)) {
+            return new org.apache.pdfbox.text.PDFTextStripper().getText(doc);
+        }
     }
 }

@@ -30,4 +30,21 @@ class EvidenceExportTest {
         assertFalse(Files.exists(chosen.resolve("first.txt")));
         assertEquals("keep", Files.readString(existing));
     }
+    @Test void midBatchCollisionReportsCompletedCopiesAndKeepsExistingData() throws Exception {
+        Path first = Files.writeString(temp.resolve("first.txt"), "first");
+        Path second = Files.writeString(temp.resolve("second.txt"), "second");
+        Path chosen = Files.createDirectory(temp.resolve("chosen"));
+        var failure = assertThrows(EvidenceExport.PartialExportException.class,
+                () -> EvidenceExport.copySelected(List.of(first, second), chosen, (working, target) -> {
+                    if (target.getFileName().equals(second.getFileName())) Files.writeString(target, "keep");
+                    Files.move(working, target);
+                }));
+        assertEquals(1, failure.getCopiedCount());
+        assertEquals(List.of(chosen.resolve("first.txt")), failure.getCopiedPaths());
+        assertEquals("first", Files.readString(chosen.resolve("first.txt")));
+        assertEquals("keep", Files.readString(chosen.resolve("second.txt")));
+        try (var files = Files.list(chosen)) {
+            assertEquals(2, files.count());
+        }
+    }
 }

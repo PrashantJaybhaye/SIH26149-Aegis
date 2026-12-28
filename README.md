@@ -12,8 +12,6 @@ Install JDK 17 or 21 and Maven. From the repository directory:
 | CLI | `mvn compile exec:java "-Dexec.mainClass=com.aegis.Main" "-Dexec.args=--cli"` |
 | Build and test | `mvn verify` |
 
-Windows verification for this revision: **61 automated tests passed**.
-
 Use ordinary user permissions for image-based testing. On Windows these Maven commands avoid the optional batch launcher's elevation prompt. Reading a live raw device can require OS permission.
 
 ## Features and limits
@@ -26,3 +24,7 @@ Use ordinary user permissions for image-based testing. On Windows these Maven co
 ## Try the sample demo
 
 Use a fresh working copy with no outputs you need and leave the USB drive unplugged. Launch the CLI and choose the end-to-end system demonstration (option 5). It generates a synthetic image, carves files from it, overwrites that image and writes local reports. For the desktop demo, click **Sample Disk**, run the scan, preview the sample JPEG, and export to an empty folder. The desktop demo does not erase the source image.
+
+## Session Activity
+
+The desktop footer opens a temporary log of blocked, cancelled, failed and completed actions. Clear and Copy apply only to this session view. Recovery PDFs and the audit ledger are saved separately in the working folder. A saved file and a saved audit record are reported separately.

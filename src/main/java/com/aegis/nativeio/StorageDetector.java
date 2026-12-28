@@ -4,13 +4,19 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.aegis.model.StorageDevice;
 
-import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.File;
-import java.io.InputStreamReader;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.nio.file.FileStore;
 import java.nio.file.Files;
 import java.util.*;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Cross-platform storage device detector and hardware enumerator for AEGIS.
@@ -65,50 +71,83 @@ public class StorageDetector {
      * Accurately distinguishes physical disks and groups their corresponding logical and OEM partitions.
      */
     private static List<StorageDevice> detectWindowsDrives() {
-        List<StorageDevice> result = new ArrayList<>();
-
         try {
             String psScript =
-                    "$d = Get-CimInstance Win32_DiskDrive | Select-Object DeviceID, Index, Model, SerialNumber, Size, InterfaceType, MediaType; " +
-                    "$p = Get-CimInstance Win32_DiskPartition | Select-Object DeviceID, DiskIndex, Index, Name, Size, Type; " +
-                    "$m = Get-CimInstance Win32_LogicalDiskToPartition | ForEach-Object { [PSCustomObject]@{ Partition = $_.Antecedent.DeviceID; Logical = $_.Dependent.DeviceID; } }; " +
-                    "$v = Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID, VolumeName, FileSystem, Size, FreeSpace; " +
+                    "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); " +
+                    "$d = Get-CimInstance -ClassName Win32_DiskDrive | Select-Object DeviceID, Index, Model, SerialNumber, Size, InterfaceType; " +
+                    "$p = Get-CimInstance -ClassName Win32_DiskPartition | Select-Object DeviceID, DiskIndex, Index, Name, Size, Type; " +
+                    "$m = Get-CimInstance -ClassName Win32_LogicalDiskToPartition | ForEach-Object { [PSCustomObject]@{ Partition = $_.Antecedent.DeviceID; Logical = $_.Dependent.DeviceID; } }; " +
+                    "$v = Get-CimInstance -ClassName Win32_LogicalDisk | Select-Object DeviceID, VolumeName, FileSystem, Size; " +
                     "[PSCustomObject]@{disks=$d; parts=$p; maps=$m; vols=$v} | ConvertTo-Json -Depth 3 -Compress";
-
-            ProcessBuilder pb = new ProcessBuilder("powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psScript);
-            Process process = pb.start();
-
-            StringBuilder sb = new StringBuilder();
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    sb.append(line);
-                }
-            }
-
-            boolean finished = process.waitFor(4500, TimeUnit.MILLISECONDS);
-            if (!finished) {
-                process.destroyForcibly();
-            } else {
-                String json = sb.toString().trim();
-                if (!json.isEmpty() && json.startsWith("{")) {
-                    List<StorageDevice> parsed = parseCimJson(json);
-                    if (!parsed.isEmpty()) {
-                        return parsed;
-                    }
-                }
-            }
-        } catch (Exception ignored) {
+            String json = runInventoryProcess(List.of("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psScript),
+                    Duration.ofMillis(4500));
+            List<StorageDevice> parsed = parseCimJson(json, systemDriveLetter());
+            if (!parsed.isEmpty()) return parsed;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return Collections.emptyList();
+        } catch (IOException | RuntimeException ignored) {
+            // Fall back without treating unavailable hardware metadata as verified.
         }
-
-        // Fallback: If CIM fails or environment is restricted, enumerate via native Java FileStore
         return detectFallbackWindowsDrives();
+    }
+
+    static String runInventoryProcess(List<String> command, Duration timeout)
+            throws IOException, InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        Process process = new ProcessBuilder(command).start();
+        FutureTask<byte[]> stdout = new FutureTask<>(() -> drain(process.getInputStream(), 2 * 1024 * 1024));
+        FutureTask<byte[]> stderr = new FutureTask<>(() -> drain(process.getErrorStream(), 64 * 1024));
+        Thread output = new Thread(stdout, "aegis-inventory-stdout");
+        Thread errors = new Thread(stderr, "aegis-inventory-stderr");
+        output.setDaemon(true);
+        errors.setDaemon(true);
+        output.start();
+        errors.start();
+        try {
+            if (!process.waitFor(Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
+                throw new IOException("Windows storage inventory timed out.");
+            }
+            byte[] result = stdout.get(Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+            stderr.get(Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+            if (process.exitValue() != 0) throw new IOException("Windows storage inventory failed.");
+            return new String(result, StandardCharsets.UTF_8).trim();
+        } catch (TimeoutException failure) {
+            throw new IOException("Windows storage inventory output timed out.", failure);
+        } catch (ExecutionException failure) {
+            throw new IOException("Windows storage inventory output could not be read.", failure.getCause());
+        } finally {
+            if (process.isAlive()) process.destroyForcibly();
+            stdout.cancel(true);
+            stderr.cancel(true);
+        }
+    }
+
+    private static byte[] drain(InputStream stream, int limit) throws IOException {
+        try (stream) {
+            ByteArrayOutputStream captured = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            boolean truncated = false;
+            for (int read; (read = stream.read(buffer)) != -1;) {
+                int keep = Math.min(read, limit - captured.size());
+                if (keep < read) truncated = true;
+                captured.write(buffer, 0, keep);
+            }
+            if (truncated) throw new IOException("Windows storage inventory output was too large.");
+            return captured.toByteArray();
+        }
+    }
+
+    private static String systemDriveLetter() {
+        String drive = System.getenv("SystemDrive");
+        return drive != null && drive.matches("(?i)[a-z]:")
+                ? drive.substring(0, 1).toUpperCase(Locale.ROOT) : "";
     }
 
     /**
      * Parses the combined JSON from Windows CIM containing disks, partitions, volume mappings, and volumes.
      */
-    private static List<StorageDevice> parseCimJson(String json) {
+    static List<StorageDevice> parseCimJson(String json, String systemLetter) {
         List<StorageDevice> devices = new ArrayList<>();
         try {
             JsonNode root = JSON_MAPPER.readTree(json);
@@ -122,8 +161,8 @@ public class StorageDetector {
             // 2. Partition to Logical Volume map: "Disk #0, Partition #1" -> "C:"
             Map<String, String> partToLogicalMap = new HashMap<>();
             for (JsonNode m : asNodeList(root.get("maps"))) {
-                String p = m.path("Partition").asText().trim();
-                String l = m.path("Logical").asText().trim();
+                String p = m.path("Partition").asText("").trim();
+                String l = m.path("Logical").asText("").trim();
                 if (!p.isEmpty() && !l.isEmpty()) {
                     partToLogicalMap.put(p, l);
                 }
@@ -145,38 +184,27 @@ public class StorageDetector {
             Set<String> placedDriveLetters = new HashSet<>();
 
             for (JsonNode diskNode : diskNodes) {
-                int diskIndex = diskNode.path("Index").asInt(0);
+                int diskIndex = diskNode.path("Index").asInt(-1);
+                if (diskIndex < 0) continue;
                 String devId = "\\\\.\\PhysicalDrive" + diskIndex;
-                String model = diskNode.path("Model").asText().trim();
+                String model = diskNode.path("Model").asText("").trim();
                 if (model.isEmpty()) {
                     model = "Physical Disk " + diskIndex;
                 }
-                String serial = diskNode.path("SerialNumber").asText().trim();
+                String serial = diskNode.path("SerialNumber").asText("").trim();
                 if (serial.isEmpty()) {
                     serial = "SN-PHYSICAL-" + diskIndex;
                 }
                 long diskSize = diskNode.path("Size").asLong(0L);
-                String ifType = diskNode.path("InterfaceType").asText().trim();
-                String mediaType = diskNode.path("MediaType").asText().trim();
+                String ifType = diskNode.path("InterfaceType").asText("").trim();
+                String busType = ifType.isEmpty() ? "Unknown" : ifType;
 
-                // Refine interface type display
-                String busType = "Direct Block";
-                String upperModel = model.toUpperCase();
-                if (upperModel.contains("NVME") || upperModel.contains("SN740") || upperModel.contains("SSD")) {
-                    busType = "NVMe";
-                } else if ("USB".equalsIgnoreCase(ifType) || upperModel.contains("USB") || mediaType.toLowerCase().contains("removable")) {
-                    busType = "USB";
-                } else if (!ifType.isEmpty()) {
-                    busType = ifType;
-                }
-
-                // Check if this physical disk hosts the OS drive (C:)
                 boolean isSysDisk = false;
                 List<JsonNode> diskParts = partsByDisk.getOrDefault(diskIndex, Collections.emptyList());
                 for (JsonNode p : diskParts) {
-                    String partId = p.path("DeviceID").asText().trim();
+                    String partId = p.path("DeviceID").asText("").trim();
                     String driveLetter = partToLogicalMap.get(partId);
-                    if (driveLetter != null && driveLetter.toUpperCase().startsWith("C")) {
+                    if (driveLetter != null && driveLetter.equalsIgnoreCase(systemLetter + ":")) {
                         isSysDisk = true;
                         break;
                     }
@@ -196,10 +224,10 @@ public class StorageDetector {
 
                 // Add child partitions and volumes for this physical drive
                 for (JsonNode partNode : diskParts) {
-                    String partId = partNode.path("DeviceID").asText().trim();
+                    String partId = partNode.path("DeviceID").asText("").trim();
                     int partIndex = partNode.path("Index").asInt(0);
                     long partSize = partNode.path("Size").asLong(0L);
-                    String partType = partNode.path("Type").asText().trim();
+                    String partType = partNode.path("Type").asText("").trim();
                     String driveLetter = partToLogicalMap.get(partId);
 
                     if (driveLetter != null && !driveLetter.isEmpty()) {
@@ -208,13 +236,13 @@ public class StorageDetector {
                         VolumeInfo volInfo = volumeMap.get(cleanLetter);
 
                         String volLabel = (volInfo != null && !volInfo.label.isEmpty()) ? volInfo.label : "";
-                        String fs = (volInfo != null && !volInfo.fileSystem.isEmpty()) ? volInfo.fileSystem : "NTFS";
+                        String fs = (volInfo != null && !volInfo.fileSystem.isEmpty()) ? volInfo.fileSystem : "Unknown";
                         long volSize = (volInfo != null && volInfo.size > 0) ? volInfo.size : partSize;
 
                         String displayName;
                         if (!volLabel.isEmpty()) {
                             displayName = volLabel + " (" + cleanLetter + ":)";
-                        } else if (cleanLetter.equals("C")) {
+                        } else if (cleanLetter.equals(systemLetter)) {
                             displayName = "OS (" + cleanLetter + ":)";
                         } else {
                             displayName = "Local Disk (" + cleanLetter + ":)";
@@ -227,7 +255,7 @@ public class StorageDetector {
                                 volSize,
                                 512,
                                 fs,
-                                cleanLetter.equals("C"),
+                                cleanLetter.equals(systemLetter),
                                 devId // child of this physical disk
                         );
                         devices.add(volDev);
@@ -248,7 +276,7 @@ public class StorageDetector {
                             fs = "NTFS";
                         } else {
                             label = "Partition " + (partIndex + 1);
-                            fs = partSize <= 33_554_432L ? "RAW" : "NTFS";
+                            fs = partSize <= 33_554_432L ? "RAW" : "Unknown";
                         }
 
                         StorageDevice oemPart = new StorageDevice(
@@ -281,7 +309,7 @@ public class StorageDetector {
 
                         VolumeInfo info = volumeMap.get(letter);
                         String label = (info != null && !info.label.isEmpty()) ? info.label + " (" + letter + ":)" : "Local Disk (" + letter + ":)";
-                        String fs = (info != null && !info.fileSystem.isEmpty()) ? info.fileSystem : "NTFS";
+                        String fs = (info != null && !info.fileSystem.isEmpty()) ? info.fileSystem : "Unknown";
 
                         devices.add(new StorageDevice(
                                 "\\\\.\\" + letter + ":",
@@ -290,7 +318,7 @@ public class StorageDetector {
                                 total,
                                 512,
                                 fs,
-                                letter.equals("C"),
+                                letter.equals(systemLetter),
                                 null
                         ));
                     } catch (Exception ignored) {}
@@ -315,11 +343,11 @@ public class StorageDetector {
     }
 
     private static void indexVolume(JsonNode v, Map<String, VolumeInfo> volumeMap) {
-        String letter = v.path("DeviceID").asText().replaceAll("[:\\\\]", "").toUpperCase().trim();
+        String letter = v.path("DeviceID").asText("").replaceAll("[:\\\\]", "").toUpperCase().trim();
         if (!letter.isEmpty()) {
             VolumeInfo info = new VolumeInfo();
-            info.label = v.path("VolumeName").asText().trim();
-            info.fileSystem = v.path("FileSystem").asText().trim();
+            info.label = v.path("VolumeName").asText("").trim();
+            info.fileSystem = v.path("FileSystem").asText("").trim();
             info.size = v.path("Size").asLong(0L);
             volumeMap.put(letter, info);
         }
@@ -347,8 +375,8 @@ public class StorageDetector {
                 long total = root.getTotalSpace();
                 if (total <= 0) continue;
 
-                boolean isSys = driveLetter.equals("C");
-                String fsType = "NTFS";
+                boolean isSys = driveLetter.equals(systemDriveLetter());
+                String fsType = "Unknown";
                 String volLabel = "";
 
                 try {

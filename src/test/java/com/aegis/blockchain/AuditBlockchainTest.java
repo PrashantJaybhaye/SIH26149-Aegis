@@ -74,4 +74,42 @@ class AuditBlockchainTest {
 
         assertEquals(block.getHash(), block.calculateHash());
     }
+
+    @Test
+    void rejectsUnreadableAndEmptyLedgersWithoutReplacingThem(@TempDir Path directory) throws Exception {
+        for (String contents : List.of("not json", "", "[]", "[null]")) {
+            Path ledger = directory.resolve("existing.json");
+            java.nio.file.Files.writeString(ledger, contents);
+            assertThrows(AuditBlockchain.AuditPersistenceException.class,
+                    () -> AuditBlockchain.createIsolatedInstance(ledger.toFile()));
+            assertEquals(contents, java.nio.file.Files.readString(ledger));
+        }
+    }
+
+    @Test
+    void failedSaveDoesNotExposeUnpersistedEntry(@TempDir Path directory) throws Exception {
+        Path target = directory.resolve("ledger.json");
+        AuditBlockchain ledger = AuditBlockchain.createIsolatedInstance(target.toFile());
+        AuditBlockchain.Block original = ledger.recordAuditBlock("TEST", "Synthetic", "Test", "", "Known good");
+        byte[] saved = java.nio.file.Files.readAllBytes(target);
+
+        java.nio.file.Files.writeString(target, "unreadable changed contents");
+        assertThrows(AuditBlockchain.AuditPersistenceException.class,
+                () -> ledger.recordAuditBlock("TEST", "Synthetic", "Test", "", "Not saved"));
+        assertEquals("unreadable changed contents", java.nio.file.Files.readString(target));
+        assertSame(original, ledger.getLatestBlock());
+        assertEquals(2, ledger.getBlocks().size());
+
+        java.nio.file.Files.write(target, saved);
+        ledger.recordAuditBlock("TEST", "Synthetic", "Test", "", "Recovered after restoring ledger");
+        assertEquals(3, AuditBlockchain.createIsolatedInstance(target.toFile()).getBlocks().size());
+    }
+
+    @Test
+    void reportsStorageErrorAtStartup(@TempDir Path directory) throws Exception {
+        Path file = java.nio.file.Files.writeString(directory.resolve("not-a-directory"), "keep");
+        assertThrows(AuditBlockchain.AuditPersistenceException.class,
+                () -> AuditBlockchain.createIsolatedInstance(file.resolve("ledger.json").toFile()));
+        assertEquals("keep", java.nio.file.Files.readString(file));
+    }
 }

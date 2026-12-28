@@ -1,5 +1,7 @@
 package com.aegis.ui;
 
+import com.aegis.util.AegisPaths;
+
 import com.aegis.audit.ReportGenerator;
 import com.aegis.blockchain.AuditBlockchain;
 import com.aegis.carver.FileCarver;
@@ -191,15 +193,18 @@ public class AegisApp extends Application {
     private Label successDestinationPath;
     private Label successBlockchainBadge;
     private File lastGeneratedCert;
+    private Button btnSuccessAuditPdf;
 
     // Bottom Status & Activity Log
     private Label bottomStatusLabel;
-    private TextArea logConsole;
+    private SessionActivityPane diagnostics;
+    private String recoveryOperationId;
+    private String activeDiagnosticOperation = "SESSION";
     private boolean logOpen = false;
     private VBox logDrawer;
     private Button btnToggleLog;
     private Timeline drawerAnimation = null;
-    private static final double DRAWER_TARGET_HEIGHT = 185.0;
+    private static final double DRAWER_TARGET_HEIGHT = 292.0;
 
     public static class CarvedFileItem {
         private final CarvedFile file;
@@ -308,7 +313,7 @@ public class AegisApp extends Application {
 
         primaryStage.show();
 
-        log("[SYSTEM] AEGIS initialized with Win32 IOCTL Direct Block Engine.");
+        diagnostic("SESSION", "INFO", "SESSION.START", "Aegis desktop session initialized.");
         refreshStorageDevices();
         refreshReports();
         startDeviceHotplugWatcher();
@@ -597,11 +602,11 @@ public class AegisApp extends Application {
         btnShowInExplorer.setStyle("-fx-background-color: #ffffff; -fx-border-color: #e5e7eb; -fx-text-fill: #111827; -fx-font-size: 11.5px; -fx-font-weight: bold; -fx-padding: 8 10; -fx-background-radius: 6; -fx-cursor: hand;");
         btnShowInExplorer.setOnAction(e -> {
             try {
-                File dir = new File("carved_evidence");
+                File dir = AegisPaths.evidence().toFile();
                 if (!dir.exists()) dir.mkdirs();
                 Desktop.getDesktop().open(dir);
             } catch (Exception ex) {
-                log("[ERROR] Open explorer failed: " + ex.getMessage());
+                activity("FAILED", "Open folder", "Windows could not open the folder.");
             }
         });
 
@@ -1662,7 +1667,7 @@ public class AegisApp extends Application {
         Label lblDest = new Label("Save to:");
         lblDest.setStyle("-fx-font-size: 12px; -fx-text-fill: #4b5563; -fx-font-weight: bold;");
 
-        destinationPathField = new TextField(new File("carved_evidence").getAbsolutePath());
+        destinationPathField = new TextField(AegisPaths.evidence().toFile().getAbsolutePath());
         destinationPathField.setMinWidth(140);
         destinationPathField.setPrefWidth(220);
 
@@ -1899,7 +1904,7 @@ public class AegisApp extends Application {
                 try {
                     Desktop.getDesktop().open(new File(cf.getOutputFilePath()));
                 } catch (Exception ex) {
-                    log("[ERROR] Could not open file: " + ex.getMessage());
+                    activity("FAILED", "Open recovered file", "Windows could not open the file.");
                 }
             }
         });
@@ -2253,28 +2258,33 @@ public class AegisApp extends Application {
 
     private void executeReviewedFileErase(java.nio.file.Path target,
             java.nio.file.attribute.BasicFileAttributes inspected, SanitizationStandard method) {
+        String trace = diagnosticOperation("FILE");
         if (method == null || !stillMatchesFileEraseTarget(target, inspected)) {
             renderFileEraseStep(null, null);
+            diagnostic(trace, "BLOCKED", "FILE_ERASE.BLOCKED", "The selected file changed or is unavailable.");
             showAlert("File changed or is unavailable", "Nothing was erased. Choose the file again to review the current target.");
             return;
         }
 
         File file = target.toFile();
-        log("[SHRED] Erasing file: " + target);
+        diagnostic(trace, "STARTED", "FILE_ERASE.START", "Overwriting the selected file.");
         if (!FileEraser.wipeFile(file, method)) {
+            diagnostic(trace, "FAILED", "FILE_ERASE.FAILED", "Overwrite or deletion could not be confirmed.");
             renderFileEraseStep(null, null);
             showAlert("File erase did not complete",
                     "The file may already have been overwritten. Check its location before trying again.");
             return;
         }
 
-        AuditBlockchain.Block block = AuditBlockchain.getInstance().recordAuditBlock(
+        AuditBlockchain.Block block = recordAuditSafely(trace,
                 "FILE_SLACK_SHREDDING", file.getName(), method.getDisplayName(),
                 "FILE_ERASE_" + System.currentTimeMillis(),
                 "Selected file overwritten and deleted. Slack space coverage not verified.");
         renderFileEraseStep(null, null);
+        diagnostic(trace, "COMPLETE", "FILE_ERASE.COMPLETE", "Selected file overwritten and deleted.");
         showSuccessScreen("File erase complete", file.getName() + " was overwritten and deleted",
                 file.getParent(), "Overwrite passes: " + method.getTotalPasses(), null, block);
+        if (block == null) showAuditWarning("File erased. Audit not saved.");
     }
 
     // =========================================================================
@@ -2327,12 +2337,14 @@ public class AegisApp extends Application {
         btnSuccessExplorer.managedProperty().bind(btnSuccessExplorer.visibleProperty());
 
         Button btnOpenPDF = scanAction("View audit PDF", AegisDesign.Mark.DOC, false);
+        btnSuccessAuditPdf = btnOpenPDF;
+        btnOpenPDF.managedProperty().bind(btnOpenPDF.visibleProperty());
         btnOpenPDF.setOnAction(e -> {
             if (lastGeneratedCert != null && lastGeneratedCert.exists()) {
                 try {
                     Desktop.getDesktop().open(lastGeneratedCert);
                 } catch (Exception ex) {
-                    log("[ERROR] Could not open PDF: " + ex.getMessage());
+                    activity("FAILED", "Open audit PDF", "Windows could not open the PDF.");
                 }
             } else {
                 showCertificatesView();
@@ -2362,7 +2374,7 @@ public class AegisApp extends Application {
         try {
             Desktop.getDesktop().open(savedFolder);
         } catch (Exception ex) {
-            log("[ERROR] Could not open recovered folder: " + ex.getMessage());
+            activity("FAILED", "Open recovered folder", "Windows could not open the folder.");
             showAlert("Couldn't open recovered folder", "Open this folder in Explorer:\n" + savedFolder.getAbsolutePath());
         }
     }
@@ -2382,6 +2394,7 @@ public class AegisApp extends Application {
     private void showSuccessScreen(String title, String summary, String source, String path, File cert,
                                    AuditBlockchain.Block block, File savedFolder) {
         this.lastGeneratedCert = cert;
+        if (btnSuccessAuditPdf != null) btnSuccessAuditPdf.setVisible(cert != null);
         btnSuccessExplorer.setVisible(savedFolder != null);
         btnSuccessExplorer.setOnAction(savedFolder == null ? null : e -> openRecoveredFolder(savedFolder));
         successTitle.setText(title);
@@ -2390,6 +2403,7 @@ public class AegisApp extends Application {
         successDestinationPath.setText((savedFolder == null ? "Details: " : "Saved to: ") + path);
         successBlockchainBadge.setVisible(block != null);
         successBlockchainBadge.setManaged(block != null);
+        successBlockchainBadge.setStyle("-fx-background-color: #f0fdf4; -fx-text-fill: #15803d; -fx-font-size: 11px; -fx-font-weight: bold; -fx-padding: 4 12; -fx-background-radius: 12;");
         if (block != null) {
             successBlockchainBadge.setText("Recorded in local audit log \u00b7 Block #" + block.getIndex());
         }
@@ -2409,6 +2423,34 @@ public class AegisApp extends Application {
     // =========================================================================
     // 7. BLOCKCHAIN AUDIT LEDGER VIEW (NTRO SIH26149 THEME HIGHLIGHT)
     // =========================================================================
+    private AuditBlockchain.Block recordAuditSafely(String trace, String action, String target, String method,
+                                                     String evidence, String details) {
+        return recordAuditSafely(trace, action, target, method, evidence, details, Map.of());
+    }
+
+    private AuditBlockchain.Block recordAuditSafely(String trace, String action, String target, String method,
+                                                     String evidence, String details, Map<String, String> outcomeFacts) {
+        try {
+            AuditBlockchain.Block entry = AuditBlockchain.getInstance().recordAuditBlock(action, target, method, evidence, details);
+            diagnostic(trace, "COMPLETE", "AUDIT.SAVED", "Local audit entry saved.", Map.of("Ledger entry", Integer.toString(entry.getIndex())));
+            return entry;
+        } catch (AuditBlockchain.AuditPersistenceException unavailable) {
+            Map<String, String> facts = new java.util.LinkedHashMap<>();
+            facts.put("Audit entry", "Not saved");
+            facts.putAll(outcomeFacts);
+            facts.put("Next check", "Local reports folder");
+            diagnostic(trace, "FAILED", "AUDIT.WRITE_FAILED", "Could not save local audit entry.", facts);
+            return null;
+        }
+    }
+
+    private void showAuditWarning(String message) {
+        successBlockchainBadge.setText(message);
+        successBlockchainBadge.setStyle("-fx-background-color: #fff7e7; -fx-text-fill: #803c08; -fx-font-size: 11px; -fx-font-weight: bold; -fx-padding: 4 12; -fx-background-radius: 12;");
+        successBlockchainBadge.setManaged(true);
+        successBlockchainBadge.setVisible(true);
+    }
+
     private void showBlockchainLedgerView() {
         if (sidebarContainer != null && navSidebar != null) {
             sidebarContainer.getChildren().setAll(navSidebar);
@@ -2427,7 +2469,19 @@ public class AegisApp extends Application {
         AegisDesign.supporting(subtitle);
         titleBox.getChildren().addAll(title, subtitle);
 
-        AuditBlockchain ledger = AuditBlockchain.getInstance();
+        final AuditBlockchain ledger;
+        try {
+            ledger = AuditBlockchain.getInstance();
+        } catch (AuditBlockchain.AuditPersistenceException unavailable) {
+            activity("FAILED", "Local audit", "Could not open the ledger. The existing file was kept.");
+            Label message = ledgerLabel("The local ledger could not be opened. Its existing file was kept.", 14, "#993823", false);
+            message.setWrapText(true);
+            Button retry = scanAction("Try again", AegisDesign.Mark.REFRESH, false);
+            retry.setOnAction(e -> showBlockchainLedgerView());
+            ledgerBox.getChildren().addAll(titleBox, message, retry);
+            contentArea.getChildren().setAll(ledgerBox);
+            return;
+        }
         Label statusBadge = new Label();
         Runnable checkLedger = () -> {
             boolean valid = ledger.isChainValid();
@@ -2586,12 +2640,12 @@ public class AegisApp extends Application {
         Region sp = new Region();
         HBox.setHgrow(sp, Priority.ALWAYS);
 
-        btnToggleLog = new Button("Activity log");
+        btnToggleLog = new Button("Session Activity");
         btnToggleLog.getStyleClass().add("aegis-footer-button");
         btnToggleLog.setGraphic(AegisDesign.vector(AegisDesign.Mark.CHEVRON));
         btnToggleLog.setContentDisplay(ContentDisplay.RIGHT);
         btnToggleLog.setGraphicTextGap(4);
-        btnToggleLog.setAccessibleText("Show activity log");
+        btnToggleLog.setAccessibleText("Show session activity");
         btnToggleLog.setOnAction(e -> toggleLog());
 
         bar.getChildren().addAll(dot, bottomStatusLabel, sp, btnToggleLog);
@@ -2599,7 +2653,7 @@ public class AegisApp extends Application {
         // Apple / iOS-Inspired Forensic Audit Console (smooth dark aesthetic)
         logDrawer = new VBox(0);
         logDrawer.getStyleClass().add("terminal-window");
-        logDrawer.setStyle("-fx-background-color: #0b0f19; -fx-border-color: #1e293b; -fx-border-width: 1 0 0 0;");
+        logDrawer.setStyle("-fx-background-color:white;");
         logDrawer.setPrefHeight(0);
         logDrawer.setMaxHeight(Region.USE_PREF_SIZE);
         logDrawer.setMinHeight(0);
@@ -2612,47 +2666,9 @@ public class AegisApp extends Application {
         clip.heightProperty().bind(logDrawer.heightProperty());
         logDrawer.setClip(clip);
 
-        // Console Top Bar
-        HBox termHeader = new HBox(10);
-        termHeader.setAlignment(Pos.CENTER_LEFT);
-        termHeader.setPadding(new Insets(8, 16, 8, 16));
-        termHeader.setStyle("-fx-background-color: #0d121f; -fx-border-color: #1e293b; -fx-border-width: 0 0 1px 0;");
-
-        Label termPromptGlyph = new Label(">_");
-        termPromptGlyph.setStyle("-fx-font-family: -apple-system, 'SF Mono', 'JetBrains Mono', 'Consolas', monospace; -fx-font-size: 12px; -fx-font-weight: 800; -fx-text-fill: #38bdf8;");
-
-        Label termTitle = new Label("AEGIS Forensic Audit Console");
-        termTitle.setStyle("-fx-font-family: 'System'; -fx-font-size: 12px; -fx-font-weight: 700; -fx-text-fill: #e2e8f0;");
-
-        Region termSpacer = new Region();
-        HBox.setHgrow(termSpacer, Priority.ALWAYS);
-
-        Button btnClearTerm = new Button("Clear");
-        btnClearTerm.setStyle("-fx-background-color: rgba(255, 255, 255, 0.08); -fx-text-fill: #94a3b8; -fx-font-size: 10.5px; -fx-padding: 3 9; -fx-background-radius: 5; -fx-cursor: hand;");
-        btnClearTerm.setOnAction(e -> {
-            if (logConsole != null) logConsole.clear();
-        });
-
-        Button btnCopyTerm = new Button("Copy");
-        btnCopyTerm.setStyle("-fx-background-color: rgba(255, 255, 255, 0.08); -fx-text-fill: #94a3b8; -fx-font-size: 10.5px; -fx-padding: 3 9; -fx-background-radius: 5; -fx-cursor: hand;");
-        btnCopyTerm.setOnAction(e -> {
-            if (logConsole != null) {
-                ClipboardContent cc = new ClipboardContent();
-                cc.putString(logConsole.getText());
-                Clipboard.getSystemClipboard().setContent(cc);
-                log("[TERMINAL] Audit log content copied to system clipboard.");
-            }
-        });
-
-        termHeader.getChildren().addAll(termPromptGlyph, termTitle, termSpacer, btnClearTerm, btnCopyTerm);
-
-        logConsole = new TextArea();
-        logConsole.setEditable(false);
-        logConsole.getStyleClass().add("terminal-text-area");
-        logConsole.setPrefHeight(150);
-        logConsole.setStyle("-fx-control-inner-background: #050811; -fx-background-color: #050811; -fx-background-insets: 0; -fx-border-color: transparent; -fx-border-width: 0; -fx-text-fill: #e2e8f0; -fx-font-family: -apple-system, 'SF Mono', 'JetBrains Mono', 'Consolas', monospace; -fx-font-size: 11.5px;");
-
-        logDrawer.getChildren().addAll(termHeader, logConsole);
+        diagnostics = new SessionActivityPane();
+        VBox.setVgrow(diagnostics, Priority.ALWAYS);
+        logDrawer.getChildren().add(diagnostics);
         container.getChildren().addAll(bar, logDrawer);
         return container;
     }
@@ -2664,7 +2680,7 @@ public class AegisApp extends Application {
 
         logOpen = !logOpen;
         btnToggleLog.getGraphic().setRotate(logOpen ? 180 : 0);
-        btnToggleLog.setAccessibleText(logOpen ? "Hide activity log" : "Show activity log");
+        btnToggleLog.setAccessibleText(logOpen ? "Hide session activity" : "Show session activity");
 
         if (logOpen) {
             logDrawer.setVisible(true);
@@ -2699,14 +2715,24 @@ public class AegisApp extends Application {
         }
     }
 
-    private void log(String msg) {
-        if (msg == null) return;
-        Platform.runLater(() -> {
-            if (logConsole != null) {
-                String time = new SimpleDateFormat("HH:mm:ss.SSS").format(new Date());
-                logConsole.appendText("[" + time + "] " + msg + "\n");
-            }
-        });
+    private String diagnosticOperation(String prefix) {
+        return diagnostics == null ? "SESSION" : diagnostics.operation(prefix);
+    }
+
+    private void diagnostic(String operation, String outcome, String code, String detail) {
+        diagnostic(operation, outcome, code, detail, Map.of());
+    }
+
+    private void diagnostic(String operation, String outcome, String code, String detail, Map<String, String> facts) {
+        var event = new SessionDiagnostics.Event(java.time.Instant.now(), outcome,
+                operation == null ? "SESSION" : operation, code, detail, facts);
+        Runnable display = () -> { if (diagnostics != null) diagnostics.append(event); };
+        if (Platform.isFxApplicationThread()) display.run(); else Platform.runLater(display);
+    }
+
+    private void activity(String outcome, String operation, String detail) {
+        String area = operation.toUpperCase(Locale.ROOT).replace(' ', '_');
+        diagnostic("SESSION", "COMPLETED".equals(outcome) ? "COMPLETE" : outcome, area + "." + outcome, detail);
     }
 
     private long pauseRequestVersion;
@@ -2749,7 +2775,7 @@ public class AegisApp extends Application {
                     scanPhaseBadge.setText("Pausing...");
                     scanPhaseBadge.setStyle("-fx-background-color: #fef3c7; -fx-border-color: #f59e0b; -fx-border-radius: 10; -fx-background-radius: 10; -fx-padding: 2 8;  -fx-text-fill: #92400e;");
                 }
-                log("[PAUSE REQUESTED] Waiting for the current operation to reach a checkpoint.");
+                diagnostic(activeDiagnosticOperation, "INFO", "TASK.PAUSE_REQUESTED", "Waiting for the worker checkpoint.");
             } else {
                 if (pauseStartedAtMs > 0) {
                     totalPausedMs += (System.currentTimeMillis() - pauseStartedAtMs);
@@ -2762,7 +2788,7 @@ public class AegisApp extends Application {
                     scanPhaseBadge.setStyle("-fx-background-color: #eff6ff; -fx-border-color: #bfdbfe; -fx-border-radius: 10; -fx-background-radius: 10; -fx-padding: 2 8;  -fx-text-fill: #1d4ed8;");
                 }
                 if (waveformPane != null) waveformPane.startAnimation();
-                log("[RESUMED] Continuing the operation.");
+                diagnostic(activeDiagnosticOperation, "INFO", "TASK.RESUMED", "Worker resumed.");
                 scanPauseLock.notifyAll();
             }
         }
@@ -2802,7 +2828,7 @@ public class AegisApp extends Application {
                             if (isScanPaused && !isScanCancelled && pauseRequestVersion == acknowledged) {
                                 if (scanPhaseBadge != null) scanPhaseBadge.setText("Paused");
                                 if (waveformPane != null) waveformPane.stopAnimation();
-                                log("[PAUSED] Worker reached the pause checkpoint.");
+                                diagnostic(activeDiagnosticOperation, "INFO", "TASK.PAUSED", "Worker reached the pause checkpoint.");
                             }
                         }
                     });
@@ -2966,11 +2992,11 @@ public class AegisApp extends Application {
         Button btnOpenDir = scanAction("Open reports folder", AegisDesign.Mark.FOLDER, false);
         btnOpenDir.setOnAction(e -> {
             try {
-                File dir = new File("reports");
+                File dir = AegisPaths.reports().toFile();
                 if (!dir.exists()) dir.mkdirs();
                 Desktop.getDesktop().open(dir);
             } catch (Exception ex) {
-                log("[ERROR] " + ex.getMessage());
+                activity("FAILED", "Open reports folder", "Windows could not open the folder.");
                 showAlert("Couldn't open reports folder", "The local reports folder couldn't be opened.");
             }
         });
@@ -3046,7 +3072,7 @@ public class AegisApp extends Application {
             try {
                 Desktop.getDesktop().open(selected.getAbsoluteFile());
             } catch (Exception ex) {
-                log("[ERROR] Could not open PDF: " + ex.getMessage());
+                activity("FAILED", "Open audit PDF", "Windows could not open the PDF.");
                 showAlert("Couldn't open PDF", "Open this report in your PDF viewer:\n" + selected.getAbsolutePath());
             }
         });
@@ -3074,7 +3100,7 @@ public class AegisApp extends Application {
             updateVisibleDeviceList();
             updateRightInspector(imgDev);
             showDrivesView();
-            log("[IMAGE ATTACHED] Mounted raw forensic image: " + f.getAbsolutePath());
+            activity("COMPLETED", "Attach image", "Disk image added to Storage Devices.");
         });
     }
 
@@ -3087,19 +3113,26 @@ public class AegisApp extends Application {
      * Guarantees the user explicitly confirms the target media, path, and read-only parameters.
      */
     private void showCarvingConfirmationDialog(StorageDevice dev) {
-        if (!checkScanLocation(dev)) return;
-        AegisDialogs.showCarvingConfirmationDialog(primaryStage, dev, () -> startCarvingOperation(dev));
+        String trace = diagnosticOperation("REC");
+        if (!checkScanLocation(dev, trace)) return;
+        AegisDialogs.showCarvingConfirmationDialog(primaryStage, dev, () -> startCarvingOperation(dev, trace));
     }
 
-    private boolean checkScanLocation(StorageDevice source) {
+    private boolean checkScanLocation(StorageDevice source, String trace) {
         if (RecoveryDestinationGuard.isFileImage(source)) return true;
-        for (Path output : List.of(Path.of("carved_evidence"), Path.of("reports"),
-                Path.of("reports", "AEGIS_audit_blockchain.json"))) {
+        if (source != null && source.getParentDevicePath() != null && !source.isLetteredVolume()) {
+            diagnostic(trace, "BLOCKED", "SCAN.BLOCKED", "This partition can be inspected but has no supported scan path.");
+            showAlert("Partition is review-only", "Select the parent disk, a mounted volume, or a disk image.");
+            return false;
+        }
+        for (Path output : List.of(AegisPaths.evidence(), AegisPaths.reports(),
+                AegisPaths.ledger())) {
             var location = RecoveryDestinationGuard.classifyScanLocation(source, output, masterDeviceList);
             if (location == RecoveryDestinationGuard.ScanLocation.DIFFERENT_DISK) continue;
             String reason = location == RecoveryDestinationGuard.ScanLocation.SAME_DISK
                     ? "Aegis would write to the disk you are trying to recover."
                     : "Aegis couldn't verify that this folder is on a different physical drive.";
+            diagnostic(trace, "BLOCKED", "SCAN.BLOCKED", reason);
             showAlert("Scan not started", reason + "\n\nOutput: " + output.toAbsolutePath().normalize()
                     + "\n\nRun Aegis from a working folder on a different physical drive, then try again."
                     + " Another drive letter may still be on the same disk.");
@@ -3109,8 +3142,18 @@ public class AegisApp extends Application {
     }
 
     private void startCarvingOperation(StorageDevice sourceDevice) {
-        if (!checkScanLocation(sourceDevice)) return;
+        startCarvingOperation(sourceDevice, diagnosticOperation("REC"));
+    }
+
+    private void startCarvingOperation(StorageDevice sourceDevice, String trace) {
+        if (!checkScanLocation(sourceDevice, trace)) return;
+        recoveryOperationId = trace;
+        activeDiagnosticOperation = trace;
         resultsSourceDevice = sourceDevice;
+        if (Boolean.getBoolean("aegis.packaged")) {
+            String folder = "Recovery-" + java.time.Instant.now().toString().replace(':', '-') + "-" + trace;
+            destinationPathField.setText(AegisPaths.root().resolve("Recovered").resolve(folder).toString());
+        }
         String sourcePath = sourceDevice.getDevicePath();
         isScanPaused = false;
         isScanCancelled = false;
@@ -3129,8 +3172,8 @@ public class AegisApp extends Application {
         Task<List<CarvedFile>> task = new Task<>() {
             @Override
             protected List<CarvedFile> call() throws java.io.IOException {
-                log("[CARVING START] Scanning raw sectors on: " + sourcePath);
-                File outDir = new File("carved_evidence");
+                diagnostic(trace, "STARTED", "SCAN.START", "Reading raw sectors from a read-only source.");
+                File outDir = AegisPaths.evidence().toFile();
 
                 return FileCarver.carveDevice(sourcePath, outDir, (phaseName, currentSector, totalSectors, bytesScanned, totalBytes, filesFound, entropy, latestFound) -> {
                     if (waitIfPausedOrCancelled()) {
@@ -3235,10 +3278,10 @@ public class AegisApp extends Application {
             if (activeScanTask != task) return;
             List<CarvedFile> results = task.getValue();
             if (isScanCancelled) {
-                log("[CARVING CANCELLED] Scan stopped by user.");
+
                 return;
             }
-            log("[CARVING COMPLETE] Raw scan finished. Extracted " + results.size() + " evidence files.");
+            diagnostic(trace, "COMPLETE", "SCAN.COMPLETE", results.size() + " file signature(s) found.", Map.of("Results", Integer.toString(results.size())));
             btnReviewFoundItems.setStyle("-fx-background-color: #16a34a; -fx-text-fill: white; -fx-font-weight: 800; -fx-padding: 6 14; -fx-background-radius: 6;");
             showResultsView();
         });
@@ -3246,7 +3289,7 @@ public class AegisApp extends Application {
         task.setOnFailed(e -> {
             if (activeScanTask != task || isScanCancelled) return;
             Throwable failure = task.getException();
-            log("[CARVING FAILED] " + failure);
+            diagnostic(trace, "FAILED", "SCAN.FAILED", "The scan did not finish. Any files already written are partial results.");
             carvedFileList.clear();
             filteredCarvedFileList.clear();
             showDrivesView();
@@ -3257,6 +3300,8 @@ public class AegisApp extends Application {
         });
 
         activeScanTask = task;
+        task.setOnCancelled(e -> diagnostic(trace, "CANCELLED", "SCAN.CANCELLED",
+                "The scan was stopped. Any files already written are partial results."));
         activeScanThread = new Thread(task, "AEGIS-CarverTask");
         activeScanThread.setDaemon(true);
         activeScanThread.start();
@@ -3292,6 +3337,7 @@ public class AegisApp extends Application {
     }
 
     private void executeRecoveryAndAudit() {
+        String trace = recoveryOperationId == null ? diagnosticOperation("REC") : recoveryOperationId;
         List<CarvedFile> selectedFiles = new ArrayList<>();
         for (CarvedFileItem item : carvedFileList) {
             if (item.isSelected()) {
@@ -3300,6 +3346,7 @@ public class AegisApp extends Application {
         }
 
         if (selectedFiles.isEmpty()) {
+            diagnostic(trace, "BLOCKED", "EXPORT.BLOCKED", "No files selected.");
             showAlert("No files selected", "Select one or more recovered files, then choose Recover Selected Evidence.");
             return;
         }
@@ -3320,16 +3367,24 @@ public class AegisApp extends Application {
             var destination = java.nio.file.Path.of(destPathStr);
             if (com.aegis.carver.RecoveryDestinationGuard.isOnSourceDisk(
                     source, destination, masterDeviceList) && !confirmSourceDiskSave()) {
+                diagnostic(trace, "CANCELLED", "EXPORT.CANCELLED", "The source-drive warning was declined.");
                 return;
             }
             var paths = selectedFiles.stream().map(cf -> java.nio.file.Path.of(cf.getOutputFilePath())).toList();
+            diagnostic(trace, "STARTED", "EXPORT.START", selectedFiles.size() + " file(s) selected.");
             destDir = com.aegis.carver.EvidenceExport.copySelected(paths, destination).toFile();
+        } catch (com.aegis.carver.EvidenceExport.PartialExportException partial) {
+            diagnostic(trace, "FAILED", "EXPORT.PARTIAL", partial.getCopiedCount() + " file(s) saved before export stopped.");
+            showAlert("Export did not finish", partial.getCopiedCount() + " file(s) were saved before it stopped."
+                    + " No existing files were replaced. Review the destination before trying again.");
+            return;
         } catch (Exception ex) {
-            log("[EXPORT] " + ex.getMessage());
+            diagnostic(trace, "FAILED", "EXPORT.FAILED", "The files could not be saved. Check the destination.");
             showAlert("Export did not finish", "No existing file was replaced. Choose an empty destination folder and try again.");
             return;
         }
         int copiedCount = selectedFiles.size();
+        diagnostic(trace, "COMPLETE", "EXPORT.COMPLETE", copiedCount + "/" + selectedFiles.size() + " selected file(s) saved.");
 
         // 1. Calculate Merkle Root / Aggregate Evidence SHA-256
         StringBuilder combinedHashes = new StringBuilder();
@@ -3339,18 +3394,26 @@ public class AegisApp extends Application {
         String evidenceMerkleHash = com.aegis.util.HashUtil.calculateSHA256(combinedHashes.toString());
 
         // 2. Record to Immutable Blockchain Ledger
-        AuditBlockchain.Block block = AuditBlockchain.getInstance().recordAuditBlock(
+        AuditBlockchain.Block block = recordAuditSafely(trace,
                 "EVIDENCE_RECOVERY",
                 source.getModel(),
                 "Raw Sector Magic-Byte Carving",
                 evidenceMerkleHash,
-                copiedCount + " of " + selectedFiles.size() + " forensic file(s) recovered to " + destDir.getAbsolutePath()
+                copiedCount + " of " + selectedFiles.size() + " forensic file(s) recovered to " + destDir.getAbsolutePath(),
+                Map.of("Export", copiedCount + "/" + selectedFiles.size() + " selected files saved",
+                        "PDF", "Not generated")
         );
 
         // 3. Generate Official PDF Certificate of Evidence Recovery
-        File cert = ReportGenerator.generateRecoveryCertificate(source, selectedFiles, block.getHash(), new File("reports"));
+        File cert = block == null ? null : ReportGenerator.generateRecoveryCertificate(
+                source, selectedFiles, block.getHash(), AegisPaths.reports().toFile());
         refreshReports();
-        log("[BLOCKCHAIN & CERTIFICATE] Recovery committed to Block #" + block.getIndex() + " | PDF: " + (cert != null ? cert.getName() : "None"));
+        if (block == null) {
+            diagnostic(trace, "SKIPPED", "REPORT.SKIPPED", "No PDF generated: ledger entry was not saved.");
+        } else {
+            diagnostic(trace, cert == null ? "FAILED" : "COMPLETE", cert == null ? "REPORT.WRITE_FAILED" : "REPORT.SAVED",
+                    cert == null ? "PDF was not saved." : "Recovery report saved.");
+        }
 
         long totalSize = 0;
         for (CarvedFile cf : selectedFiles) totalSize += cf.getLengthBytes();
@@ -3358,6 +3421,8 @@ public class AegisApp extends Application {
 
         // 4. Transition to Step 4 Success Screen
         showRecoveryComplete(copiedCount, sz, source.getModel(), destDir, cert, block);
+        if (block == null) showAuditWarning("Files saved. Audit not saved; no PDF created.");
+        else if (cert == null) showAuditWarning("Files and audit entry saved. PDF not saved.");
     }
 
     // =========================================================================
@@ -3365,6 +3430,7 @@ public class AegisApp extends Application {
     // =========================================================================
     private void promptAndSanitizeDrive(StorageDevice dev) {
         if (!isDiskImage(dev)) {
+            activity("BLOCKED", "Disk image erase", "Physical drives cannot be erased.");
             showAlert("Physical wiping disabled", "Only a disposable .img or .raw file can be overwritten in this build.");
             return;
         }
@@ -3372,6 +3438,8 @@ public class AegisApp extends Application {
     }
 
     private void startDriveSanitization(StorageDevice dev, SanitizationStandard standard) {
+        String trace = diagnosticOperation("IMG");
+        activeDiagnosticOperation = trace;
         showScanningView("Sanitizing \"" + dev.getModel() + "\"", "Executing " + standard.getDisplayName(), true);
 
         final long startTime = System.currentTimeMillis();
@@ -3384,7 +3452,7 @@ public class AegisApp extends Application {
         Task<Boolean> task = new Task<>() {
             @Override
             protected Boolean call() {
-                log("[SANITIZATION START] Target: " + dev.getDevicePath() + " using " + standard.getDisplayName());
+                diagnostic(trace, "STARTED", "IMAGE_ERASE.START", "Overwriting the selected disk image.");
                 return DriveEraser.sanitizeDrive(dev, standard, (pass, totalPasses, bytesWritten, totalBytes, entropy, pattern) -> {
                     if (waitIfPausedOrCancelled()) {
                         return;
@@ -3442,28 +3510,35 @@ public class AegisApp extends Application {
             if (activeScanTask != task || isScanCancelled) return;
             boolean success = Boolean.TRUE.equals(task.getValue());
             if (success) {
-                log("[IMAGE ERASE] Disk-image overwrite and readback completed.");
+                diagnostic(trace, "COMPLETE", "IMAGE_ERASE.VERIFIED", "Final overwrite readback verified.");
+                AuditBlockchain.Block block = recordAuditSafely(trace, "DISK_IMAGE_OVERWRITE",
+                        dev.getModel(), standard.getDisplayName(), "Not recorded",
+                        "Final pass verified on an image file only. No physical drive was wiped.");
                 showSuccessScreen("Disk image overwritten", dev.getFormattedSize() + " image file",
-                        dev.getModel(), dev.getDevicePath(), null, null);
+                        dev.getModel(), dev.getDevicePath(), null, block);
+                if (block == null) showAuditWarning("Image overwritten. Audit not saved.");
             } else {
-                showAlert("Image overwrite not verified", "The image may have been partially changed. No certificate was issued.");
+                diagnostic(trace, "FAILED", "IMAGE_ERASE.FAILED", "The overwrite was not verified.");
+                showSanitizerDedicatedView();
+                showAlert("Image overwrite not verified", "The image may have been partially changed. No report was issued.");
             }
         });
         task.setOnFailed(e -> {
             if (activeScanTask != task || isScanCancelled) return;
-            log("[IMAGE ERASE] " + task.getException());
+            diagnostic(trace, "FAILED", "IMAGE_ERASE.FAILED", "The overwrite did not finish.");
             showAlert("Image overwrite failed", "No certificate was issued.");
             showSanitizerDedicatedView();
         });
 
         activeScanTask = task;
+        task.setOnCancelled(e -> diagnostic(trace, "CANCELLED", "IMAGE_ERASE.CANCELLED", "The image may already have been partly overwritten."));
         activeScanThread = new Thread(task, "AEGIS-SanitizeTask");
         activeScanThread.setDaemon(true);
         activeScanThread.start();
     }
 
     private void runFullBenchmarkDemo() {
-        log("[BENCHMARK] Generating 10 MB synthetic evidence disk image (test_evidence.raw)...");
+        activity("STARTED", "Sample Disk", "Preparing a synthetic disk image.");
 
         Task<Void> task = new Task<>() {
             @Override
@@ -3478,7 +3553,7 @@ public class AegisApp extends Application {
                     updateVisibleDeviceList();
                     drivesTable.getSelectionModel().select(mockDev);
                     updateRightInspector(mockDev);
-                    log("[DEMO] Mounted 10 MB synthetic evidence disk into device inventory.");
+                    activity("COMPLETED", "Sample Disk", "Synthetic disk image ready.");
                     showCarvingConfirmationDialog(mockDev);
                 });
 
@@ -3486,7 +3561,13 @@ public class AegisApp extends Application {
             }
         };
 
-        new Thread(task).start();
+        task.setOnFailed(e -> {
+            activity("FAILED", "Sample Disk", "Aegis could not prepare the sample.");
+            showAlert("Sample Disk failed", "Aegis could not create the sample image.");
+        });
+        Thread sampleWorker = new Thread(task, "AEGIS-SampleDisk");
+        sampleWorker.setDaemon(true);
+        sampleWorker.start();
     }
 
     private Node createTableLoadingPlaceholder() {
@@ -3549,7 +3630,7 @@ public class AegisApp extends Application {
                         previousState = currentState;
                         StorageDetector.invalidateCache();
                         Platform.runLater(() -> {
-                            log("[AUTO-DETECT] Storage media hardware change detected (drive inserted/removed). Instantly updating table...");
+                            diagnostic("SESSION", "INFO", "INVENTORY.CHANGED", "Storage change detected; refreshing inventory.");
                             refreshStorageDevices(true); // Smooth, non-disruptive update
                         });
                     }
@@ -3629,7 +3710,7 @@ public class AegisApp extends Application {
                 btnRefresh.setGraphic(null);
                 btnRefresh.setStyle("-fx-background-color: transparent; -fx-text-fill: #0071e3; -fx-font-size: 11.5px; -fx-font-weight: 600; -fx-cursor: hand; -fx-padding: 3 8; -fx-background-radius: 6;");
             }
-            log("[DEVICES] Storage media updated. Found " + masterDeviceList.size() + " active device(s).");
+            diagnostic("SESSION", "COMPLETE", "INVENTORY.REFRESH", masterDeviceList.size() + " item(s) listed.");
         });
 
         task.setOnFailed(e -> {
@@ -3648,7 +3729,7 @@ public class AegisApp extends Application {
                 btnRefresh.setGraphic(null);
                 btnRefresh.setStyle("-fx-background-color: transparent; -fx-text-fill: #0071e3; -fx-font-size: 11.5px; -fx-font-weight: 600; -fx-cursor: hand; -fx-padding: 3 8; -fx-background-radius: 6;");
             }
-            log("[ERROR] Storage device refresh failed: " + task.getException());
+            activity("FAILED", "Drive detection", "Windows inventory could not be refreshed.");
         });
 
         Thread th = new Thread(task, "AEGIS-DeviceRefreshTask");
@@ -3665,7 +3746,7 @@ public class AegisApp extends Application {
     }
 
     private void refreshReports() {
-        File dir = new File("reports");
+        File dir = AegisPaths.reports().toFile();
         File[] files = dir.listFiles(file -> file.isFile()
                 && file.getName().toLowerCase(Locale.ROOT).endsWith(".pdf"));
         if (files == null) {

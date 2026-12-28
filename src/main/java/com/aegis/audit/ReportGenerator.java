@@ -1,5 +1,7 @@
 package com.aegis.audit;
 
+import com.aegis.util.AegisPaths;
+
 import com.aegis.model.CarvedFile;
 import com.aegis.model.SanitizationStandard;
 import com.aegis.model.StorageDevice;
@@ -15,15 +17,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.List;
 
-/**
- * Cryptographic PDF Audit Report and Certificate Generator.
- * <p>
- * Generates court-admissible PDF certificates for:
- * <ul>
- *   <li>Data Sanitization Operations (verifying NIST SP 800-88 / DoD 5220.22-M overwrite compliance).</li>
- *   <li>Digital Evidence Recovery Operations (documenting chain of custody and SHA-256 evidence hashes).</li>
- * </ul>
- */
+/** Generates local PDF operation reports. These are not compliance certificates. */
 public class ReportGenerator {
 
     private static final String APP_NAME = "AEGIS - Active Erasure & Guarded Information Suite";
@@ -34,7 +28,7 @@ public class ReportGenerator {
     }
 
     /**
-     * Generates a PDF Forensic Sanitization Certificate compliant with NIST 800-88 / DoD standards.
+     * Generates a PDF report for an overwrite of a disposable image file.
      *
      * @param device sanitized storage media
      * @param standard standard and pass count applied
@@ -48,13 +42,18 @@ public class ReportGenerator {
     }
 
     /**
-     * Generates a PDF Forensic Sanitization Certificate with the measured post-wipe entropy value.
+     * Generates a PDF image overwrite report with optional measured readback entropy.
      */
     public static File generateSanitizationCertificate(StorageDevice device, SanitizationStandard standard,
                                                        String verificationHash, File outputDir,
                                                        double measuredEntropy) {
+        if (device == null || device.getDevicePath() == null || device.isPhysical()
+                || device.getDevicePath().startsWith("\\\\.\\")
+                || !device.getDevicePath().toLowerCase(java.util.Locale.ROOT).matches(".*\\.(img|raw)")) {
+            return null;
+        }
         if (outputDir == null) {
-            outputDir = new File("reports");
+            outputDir = AegisPaths.reports().toFile();
         }
         if (!outputDir.exists()) {
             outputDir.mkdirs();
@@ -62,49 +61,39 @@ public class ReportGenerator {
         SanitizationStandard effectiveStd = standard != null ? standard : SanitizationStandard.NIST_800_88_CLEAR;
         File certFile = new File(outputDir, "Sanitization_Certificate_" + System.currentTimeMillis() + ".pdf");
 
-        String entropySummary;
-        if (measuredEntropy >= 0.0) {
-            if (measuredEntropy <= 0.0001) {
-                entropySummary = String.format("VERIFIED (%.4f bits/byte - Zero State)", measuredEntropy);
-            } else if (measuredEntropy >= 7.8) {
-                entropySummary = String.format("VERIFIED (%.4f bits/byte - Uniform Random State)", measuredEntropy);
-            } else {
-                entropySummary = String.format("MEASURED (%.4f bits/byte)", measuredEntropy);
-            }
-        } else if (effectiveStd == SanitizationStandard.RANDOM_FILL || effectiveStd == SanitizationStandard.DOD_5220_22_M) {
-            entropySummary = "VERIFIED (High-Entropy Random Overwrite)";
-        } else {
-            entropySummary = "VERIFIED (0.0000 bits/byte - Zero State)";
-        }
+        String entropySummary = Double.isFinite(measuredEntropy) && measuredEntropy >= 0.0 && measuredEntropy <= 8.0
+                ? String.format(java.util.Locale.ROOT, "%.4f bits/byte (measured)", measuredEntropy)
+                : "Not recorded";
 
         try (PDDocument document = new PDDocument()) {
             PDPage page = new PDPage();
             document.addPage(page);
 
             try (PDPageContentStream cs = new PDPageContentStream(document, page)) {
-                writeReportHeader(cs, "CERTIFICATE OF DATA SANITIZATION", APP_NAME);
+                writeReportHeader(cs, "DISK IMAGE OVERWRITE REPORT", APP_NAME);
 
                 int y = 690;
                 y = writeProperty(cs, "Date & Timestamp:", FormatUtil.currentTimestamp(), y);
-                y = writeProperty(cs, "Target Device Path:", device != null ? device.getDevicePath() : "N/A", y);
-                y = writeProperty(cs, "Model / Friendly Name:", device != null ? device.getModel() : "Storage Media", y);
-                y = writeProperty(cs, "Hardware Serial Number:", (device != null && device.getSerialNumber() != null) ? device.getSerialNumber() : "N/A", y);
-                y = writeProperty(cs, "Interface / Bus Type:", device != null ? device.getInterfaceType() : "Direct Block IO", y);
-                y = writeProperty(cs, "Total Capacity:", device != null ? (device.getFormattedSize() + " (" + device.getTotalBytes() + " bytes)") : "N/A", y);
+                y = writeProperty(cs, "Target Image Path:", device != null ? device.getDevicePath() : "N/A", y);
+                y = writeProperty(cs, "Model / Friendly Name:", device != null ? device.getModel() : "Disk Image", y);
+                y = writeProperty(cs, "Image Identifier:", (device != null && device.getSerialNumber() != null) ? device.getSerialNumber() : "N/A", y);
+                y = writeProperty(cs, "Source Type:", device != null ? device.getInterfaceType() : "Direct Block IO", y);
+                y = writeProperty(cs, "Image Size:", device != null ? (device.getFormattedSize() + " (" + device.getTotalBytes() + " bytes)") : "N/A", y);
 
                 y -= 10;
-                y = writeProperty(cs, "Sanitization Standard:", effectiveStd.getDisplayName(), y);
-                y = writeProperty(cs, "Pass Count Executed:", effectiveStd.getTotalPasses() + (effectiveStd.getTotalPasses() == 1 ? " Pass" : " Passes"), y);
-                y = writeProperty(cs, "Post-Wipe Entropy Check:", entropySummary, y);
-                y = writeProperty(cs, "Verification SHA-256:", FormatUtil.truncateHash(verificationHash, 32), y);
+                y = writeProperty(cs, "Selected Overwrite Profile:", effectiveStd.getDisplayName(), y);
+                y = writeProperty(cs, "Profile Pass Count:", effectiveStd.getTotalPasses() + (effectiveStd.getTotalPasses() == 1 ? " Pass" : " Passes"), y);
+                y = writeProperty(cs, "Readback Entropy:", entropySummary, y);
+                y = writeProperty(cs, "Operation Reference:", FormatUtil.truncateHash(verificationHash, 32), y);
 
                 y -= 20;
-                writeSectionHeader(cs, "COMPLIANCE VERIFICATION & AUDIT SIGNATURE", y);
+                writeSectionHeader(cs, "SCOPE AND LIMITS", y);
                 y -= 20;
 
                 writeParagraph(cs, y, 9, 12,
-                        "This certificate verifies that all LBAs on the target device have been overwritten in compliance with",
-                        effectiveStd.getDescription());
+                        "This report describes an overwrite operation on a disk image file, not on physical media.",
+                        "Entropy is a readback measurement, not proof of erasure.",
+                        "This report does not certify compliance or hardware sanitization.");
             }
 
             document.save(certFile);
@@ -118,7 +107,7 @@ public class ReportGenerator {
     }
 
     /**
-     * Generates a PDF Digital Evidence Recovery Certificate and Chain of Custody Report.
+     * Generates a PDF report of files extracted by signature-based recovery.
      *
      * @param device source storage media
      * @param files list of carved evidence files
@@ -129,7 +118,7 @@ public class ReportGenerator {
     public static File generateRecoveryCertificate(StorageDevice device, List<CarvedFile> files,
                                                    String blockchainBlockHash, File outputDir) {
         if (outputDir == null) {
-            outputDir = new File("reports");
+            outputDir = AegisPaths.reports().toFile();
         }
         if (!outputDir.exists()) {
             outputDir.mkdirs();
@@ -142,11 +131,11 @@ public class ReportGenerator {
             document.addPage(page);
 
             try (PDPageContentStream cs = new PDPageContentStream(document, page)) {
-                writeReportHeader(cs, "CERTIFICATE OF DIGITAL EVIDENCE RECOVERY", APP_NAME);
+                writeReportHeader(cs, "FILE RECOVERY REPORT", APP_NAME);
 
                 int y = 690;
                 y = writeProperty(cs, "Recovery Timestamp:", FormatUtil.currentTimestamp(), y);
-                y = writeProperty(cs, "Source Storage Media:", device != null ? device.getModel() : "Raw Forensic Image", y);
+                y = writeProperty(cs, "Source Disk Image:", device != null ? device.getModel() : "Raw Forensic Image", y);
                 y = writeProperty(cs, "Source Device Path:", device != null ? device.getDevicePath() : "Direct Block IO", y);
                 y = writeProperty(cs, "Serial / Hardware ID:", (device != null && device.getSerialNumber() != null) ? device.getSerialNumber() : "N/A", y);
                 y = writeProperty(cs, "Carved File Count:", safeFiles.size() + " forensic evidence file(s)", y);
@@ -158,8 +147,8 @@ public class ReportGenerator {
                 y = writeProperty(cs, "Total Recovered Volume:", String.format("%s (%d bytes)", FormatUtil.formatBytes(totalBytes), totalBytes), y);
 
                 y -= 5;
-                y = writeProperty(cs, "Carving Methodology:", "Deep Unallocated Sector Signature Match + Footers", y);
-                y = writeProperty(cs, "Blockchain Block Hash:", FormatUtil.truncateHash(blockchainBlockHash, 32), y);
+                y = writeProperty(cs, "Carving Methodology:", "Raw sector signature matching", y);
+                y = writeProperty(cs, "Local Audit Entry (partial ID):", FormatUtil.truncateHash(blockchainBlockHash, 32), y);
 
                 y -= 15;
                 writeSectionHeader(cs, "EXTRACTED EVIDENCE MANIFEST SAMPLE (FIRST 8 ITEMS)", y);
@@ -183,12 +172,12 @@ public class ReportGenerator {
                 }
 
                 y -= 15;
-                writeSectionHeader(cs, "FORENSIC INTEGRITY ATTESTATION:", y);
+                writeSectionHeader(cs, "RECOVERY LIMITS", y);
                 y -= 14;
 
                 writeParagraph(cs, y, 8, 10,
-                        "All extracted files have been cryptographically hashed and verified against unallocated media boundaries.",
-                        "Chain of custody is permanently anchored in the AEGIS immutable cryptographic audit ledger.");
+                        "File signatures identify possible data; they do not prove a file was deleted or is complete.",
+                        "Hashes identify extracted bytes. This report is not a chain-of-custody certification.");
             }
 
             document.save(certFile);

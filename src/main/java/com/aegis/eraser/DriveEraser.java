@@ -12,6 +12,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.SecureRandom;
+import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Locale;
 
@@ -66,6 +67,7 @@ public class DriveEraser {
             if (channel.size() != totalBytes) {
                 throw new IOException("Image size differs from the selected target size.");
             }
+            MessageDigest expected = MessageDigest.getInstance("SHA-256");
             for (int pass = 1; pass <= totalPasses; pass++) {
                 String patternName = getPatternDescription(standard, pass);
                 channel.position(0);
@@ -80,6 +82,7 @@ public class DriveEraser {
                     ByteBuffer byteBuffer = ByteBuffer.wrap(buffer, 0, chunkSize);
                     int written = channel.write(byteBuffer);
                     if (written <= 0) throw new IOException("Image write made no progress.");
+                    if (pass == totalPasses) expected.update(buffer, 0, written);
                     bytesWritten += written;
 
                     double entropy = EntropyCalculator.calculateShannonEntropy(buffer, chunkSize);
@@ -93,7 +96,7 @@ public class DriveEraser {
                 channel.force(true);
             }
 
-            return verifySanitization(channel, totalBytes, bufferSize);
+            return verifySanitization(channel, totalBytes, bufferSize, expected.digest());
 
         } catch (Exception e) {
             System.err.println("Image overwrite failed: " + e.getMessage());
@@ -176,9 +179,10 @@ public class DriveEraser {
         return "Pass " + pass + "/" + standard.getTotalPasses() + " (" + standard.getDisplayName() + ")";
     }
 
-    private static boolean verifySanitization(FileChannel channel, long totalBytes, int bufferSize) {
+    private static boolean verifySanitization(FileChannel channel, long totalBytes, int bufferSize, byte[] expectedDigest) {
         try {
             channel.position(0);
+            MessageDigest actual = MessageDigest.getInstance("SHA-256");
             byte[] checkBuffer = new byte[bufferSize];
             long bytesChecked = 0;
             double maxEntropySeen = 0.0;
@@ -189,6 +193,7 @@ public class DriveEraser {
                 while (buf.hasRemaining()) {
                     if (channel.read(buf) <= 0) throw new IOException("Image readback was incomplete.");
                 }
+                actual.update(checkBuffer, 0, chunkSize);
                 bytesChecked += chunkSize;
 
                 double entropy = EntropyCalculator.calculateShannonEntropy(checkBuffer, chunkSize);
@@ -197,6 +202,7 @@ public class DriveEraser {
                 }
             }
 
+            if (channel.size() != totalBytes || !MessageDigest.isEqual(expectedDigest, actual.digest())) return false;
             System.out.printf("[READBACK COMPLETE] Maximum image entropy: %.4f bits/byte.%n", maxEntropySeen);
             return true;
         } catch (Exception e) {

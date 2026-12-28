@@ -1,5 +1,7 @@
 package com.aegis;
 
+import com.aegis.util.AegisPaths;
+
 import com.aegis.audit.ReportGenerator;
 import com.aegis.blockchain.AuditBlockchain;
 import com.aegis.carver.FileCarver;
@@ -164,15 +166,18 @@ public class Main {
 
                 if (success) {
                     String verifyHash = HashUtil.calculateSHA256(dev.getDevicePath() + "|" + std.name() + "|" + System.currentTimeMillis());
-                    AuditBlockchain.getInstance().recordAuditBlock(
+                    AuditBlockchain.Block entry = terminalAudit(
                             "DATA_SANITIZATION",
                             dev.getModel(),
                             std.getDisplayName(),
                             verifyHash,
                             "Sanitized " + dev.getFormattedSize() + " (last entropy: " + String.format("%.4f", Math.max(0.0, lastEntropy[0])) + " bits/byte)"
                     );
-                    File certDir = new File("reports");
-                    ReportGenerator.generateSanitizationCertificate(dev, std, verifyHash, certDir, lastEntropy[0]);
+                    File certDir = AegisPaths.reports().toFile();
+                    if (entry != null && ReportGenerator.generateSanitizationCertificate(
+                            dev, std, entry.getHash(), certDir, lastEntropy[0]) == null) {
+                        System.err.println("Image overwritten and audit entry saved, but the PDF was not saved.");
+                    }
                 }
             } else {
                 System.out.println("\n[ABORTED] Wipe operation cancelled. Confirmation text did not match 'WIPE'.");
@@ -183,14 +188,35 @@ public class Main {
     }
 
     private static void runFileEraser(Scanner scanner) {
-        System.out.print("\nEnter path to file to securely delete: ");
-        String filePath = scanner.nextLine().trim();
-        File file = new File(filePath);
-        if (file.exists()) {
-            boolean wiped = FileEraser.wipeFile(file, SanitizationStandard.DOD_5220_22_M);
-            System.out.println("Selective File Erasure: " + (wiped ? "SUCCESSFUL" : "FAILED"));
-        } else {
-            System.err.println("File not found: " + filePath);
+        System.out.print("\nEnter the path to one disposable file: ");
+        if (!scanner.hasNextLine()) return;
+        String input = scanner.nextLine().trim();
+        if (input.isBlank()) return;
+        try {
+            Path target = Path.of(input).toAbsolutePath().normalize();
+            System.out.println("Selected file: " + target);
+            System.out.print("Type ERASE to overwrite and delete this file: ");
+            if (!scanner.hasNextLine() || !"ERASE".equals(scanner.nextLine().trim())) {
+                System.out.println("File erase cancelled. No changes made.");
+                return;
+            }
+            boolean erased = FileEraser.wipeFile(target.toFile(), SanitizationStandard.DOD_5220_22_M);
+            System.out.println(erased ? "File overwritten and deleted." : "File erase did not complete. Check the file before retrying.");
+            if (erased) terminalAudit("FILE_ERASE", target.getFileName().toString(),
+                    SanitizationStandard.DOD_5220_22_M.getDisplayName(), "Not recorded",
+                    "One selected file overwritten and deleted; other copies were not verified.");
+        } catch (IllegalArgumentException | SecurityException invalid) {
+            System.err.println("File erase not started: select a valid regular file.");
+        }
+    }
+
+    private static AuditBlockchain.Block terminalAudit(String action, String target, String method,
+                                                       String evidence, String detail) {
+        try {
+            return AuditBlockchain.getInstance().recordAuditBlock(action, target, method, evidence, detail);
+        } catch (AuditBlockchain.AuditPersistenceException unavailable) {
+            System.err.println("Operation succeeded, but the audit was not saved. No audit PDF was created.");
+            return null;
         }
     }
 
@@ -204,7 +230,7 @@ public class Main {
         }
         String normalized = FileCarver.normalizeDevicePath(input);
         StorageDevice source = new StorageDevice(normalized, "Scan source", null, 0, 512, "Unknown", false);
-        File output = new File("carved_output");
+        File output = AegisPaths.cliRecovery().toFile();
         try {
             if (normalized.startsWith("\\\\.\\")) {
                 String device = normalized.substring(4);
@@ -219,7 +245,7 @@ public class Main {
                             ? "Output is on the same physical disk as the source."
                             : "Couldn't verify that the output is on a different physical disk.";
                     System.err.println("Scan not started: " + reason
-                            + "\nRun Aegis from a working folder on another physical drive.\nOutput: "
+                            + "\nUse an Aegis data folder on another physical drive (set -Daegis.dataDir to an absolute path).\nOutput: "
                             + output.getAbsolutePath());
                     return;
                 }
@@ -266,7 +292,7 @@ public class Main {
 
             // 2. Perform File Carving on Raw Evidence
             System.out.println("\n[STEP 2] Running Advanced File Carving on Raw Disk Image...");
-            File outputDir = new File("carved_evidence");
+            File outputDir = AegisPaths.evidence().toFile();
             List<CarvedFile> carved = FileCarver.carveDevice(mockImage.getAbsolutePath(), outputDir);
 
             System.out.println("\nExtracted Evidence Results:");
@@ -290,21 +316,24 @@ public class Main {
             }
 
             // 4. Generate a local demonstration report
-            System.out.println("\n\n[STEP 4] Generating Tamper-Evident Forensic Audit Certificate PDF...");
+            System.out.println("\n\n[STEP 4] Saving the local audit entry and PDF report...");
             String verifyHash = HashUtil.calculateSHA256(mockDev.getDevicePath() + "|" + wiped + "|" + System.currentTimeMillis());
-            AuditBlockchain.Block block = AuditBlockchain.getInstance().recordAuditBlock(
+            AuditBlockchain.Block block = terminalAudit(
                     "DEMO_BENCHMARK",
                     mockDev.getModel(),
                     SanitizationStandard.NIST_800_88_CLEAR.getDisplayName(),
                     verifyHash,
                     "Carved " + carved.size() + " file(s) and sanitized synthetic image (status: " + (wiped ? "VERIFIED" : "FAILED") + ")"
             );
-            File reportsDir = new File("reports");
+            if (block == null) return;
+            File reportsDir = AegisPaths.reports().toFile();
             File pdfCert = ReportGenerator.generateSanitizationCertificate(mockDev, SanitizationStandard.NIST_800_88_CLEAR,
-                    verifyHash, reportsDir, demoEntropy[0]);
-            if (pdfCert != null) {
-                System.out.println("  [CERTIFICATE CREATED] " + pdfCert.getName() + " | Blockchain Block #" + block.getIndex());
+                    block.getHash(), reportsDir, demoEntropy[0]);
+            if (pdfCert == null) {
+                System.err.println("Demo recovery and image overwrite succeeded, but the PDF was not saved.");
+                return;
             }
+            System.out.println("  [REPORT SAVED] " + pdfCert.getName() + " | Local audit entry #" + block.getIndex());
 
             System.out.println("\n=========================================================================");
             System.out.println("  DEMONSTRATION COMPLETED SUCCESSFULLY! ALL MODULES FUNCTIONAL!          ");

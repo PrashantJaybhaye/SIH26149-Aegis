@@ -1,33 +1,46 @@
 package com.aegis.blockchain;
 
+import com.aegis.util.AegisPaths;
+
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.aegis.util.FormatUtil;
 import com.aegis.util.HashUtil;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.channels.FileChannel;
+import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
-/**
- * Immutable Cryptographic Audit Ledger for AEGIS.
- * <p>
- * Implements a SHA-256 hash-chained block ledger for every sanitization, file shredding,
- * and evidence carving operation. Ensures tamper-evident forensic chain of custody
- * and court admissibility.
- */
+/** Local hash-linked audit ledger. Successful entries are saved before being returned. */
 public class AuditBlockchain {
 
-    private static final String LEDGER_PATH = "reports/AEGIS_audit_blockchain.json";
     private static final String ZERO_HASH = "0000000000000000000000000000000000000000000000000000000000000000";
 
     private static AuditBlockchain instance;
 
     private List<Block> chain;
     private final ObjectMapper mapper;
-    private final File activeLedgerFile;
+    private final Path ledgerPath;
+    private byte[] savedBytes;
+
+    public static final class AuditPersistenceException extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+
+        public AuditPersistenceException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
 
     /**
      * An individual block within the forensic audit ledger.
@@ -111,7 +124,8 @@ public class AuditBlockchain {
     private AuditBlockchain(File ledgerFile) {
         this.mapper = new ObjectMapper();
         this.mapper.enable(SerializationFeature.INDENT_OUTPUT);
-        this.activeLedgerFile = ledgerFile != null ? ledgerFile : new File(LEDGER_PATH);
+        this.mapper.enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+        this.ledgerPath = (ledgerFile != null ? ledgerFile.toPath() : AegisPaths.ledger()).toAbsolutePath().normalize();
         this.chain = new ArrayList<>();
         loadChainFromDisk();
     }
@@ -125,7 +139,7 @@ public class AuditBlockchain {
 
     public static synchronized AuditBlockchain getInstance() {
         if (instance == null) {
-            instance = new AuditBlockchain(new File(LEDGER_PATH));
+            instance = new AuditBlockchain(AegisPaths.ledger().toFile());
         }
         return instance;
     }
@@ -134,18 +148,24 @@ public class AuditBlockchain {
      * Loads the blockchain from disk or creates the genesis block.
      */
     private void loadChainFromDisk() {
-        if (activeLedgerFile.exists() && activeLedgerFile.length() > 0) {
-            try {
-                this.chain = mapper.readValue(activeLedgerFile, new TypeReference<List<Block>>() {});
-                if (this.chain == null || this.chain.isEmpty()) {
-                    createGenesisBlock();
-                }
-            } catch (Exception e) {
-                System.err.println("AuditBlockchain: Failed reading existing ledger (" + e.getMessage() + "), initializing fresh chain.");
+        try {
+            if (Files.notExists(ledgerPath, LinkOption.NOFOLLOW_LINKS)) {
                 createGenesisBlock();
+                return;
             }
-        } else {
-            createGenesisBlock();
+            if (!Files.isRegularFile(ledgerPath, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Ledger path is not a regular file.");
+            }
+            byte[] existing = Files.readAllBytes(ledgerPath);
+            List<Block> loaded = mapper.readValue(existing, new TypeReference<List<Block>>() {});
+            if (loaded == null || loaded.isEmpty() || loaded.stream().anyMatch(block -> block == null)) {
+                throw new IOException("Ledger does not contain readable audit entries.");
+            }
+            this.chain = loaded;
+            if (!isChainValid()) throw new IOException("Existing ledger validation failed.");
+            this.savedBytes = existing;
+        } catch (IOException | SecurityException ex) {
+            throw new AuditPersistenceException("Existing audit ledger could not be read. It was not replaced.", ex);
         }
     }
 
@@ -153,7 +173,6 @@ public class AuditBlockchain {
      * Initializes the root Genesis block anchoring the forensic chain.
      */
     private void createGenesisBlock() {
-        chain = new ArrayList<>();
         String time = FormatUtil.currentTimestamp();
         Block genesis = new Block(
                 0,
@@ -165,12 +184,12 @@ public class AuditBlockchain {
                 "AEGIS Forensic Audit Blockchain Initialized",
                 ZERO_HASH
         );
-        chain.add(genesis);
-        saveChainToDisk();
+        persist(List.of(genesis));
+        chain = new ArrayList<>(List.of(genesis));
     }
 
     /**
-     * Appends a new immutable audit block to the ledger and persists it to disk.
+     * Appends a new audit block to the ledger and persists it to disk.
      */
     public synchronized Block recordAuditBlock(String action, String targetDevice, String standardOrMethod,
                                                String evidenceHash, String details) {
@@ -180,8 +199,10 @@ public class AuditBlockchain {
         String prevHash = lastBlock.getHash();
 
         Block newBlock = new Block(newIndex, time, action, targetDevice, standardOrMethod, evidenceHash, details, prevHash);
-        chain.add(newBlock);
-        saveChainToDisk();
+        List<Block> proposed = new ArrayList<>(chain);
+        proposed.add(newBlock);
+        persist(proposed);
+        chain = proposed;
         return newBlock;
     }
 
@@ -189,9 +210,6 @@ public class AuditBlockchain {
      * Retrieves the latest block on the chain.
      */
     public synchronized Block getLatestBlock() {
-        if (chain.isEmpty()) {
-            createGenesisBlock();
-        }
         return chain.get(chain.size() - 1);
     }
 
@@ -242,15 +260,38 @@ public class AuditBlockchain {
     /**
      * Persists the block chain to disk as formatted JSON.
      */
-    private synchronized void saveChainToDisk() {
+    private void persist(List<Block> proposed) {
+        Path temp = null;
         try {
-            File parentDir = activeLedgerFile.getParentFile();
-            if (parentDir != null && !parentDir.exists()) {
-                parentDir.mkdirs();
+            if (savedBytes == null) {
+                if (!Files.notExists(ledgerPath, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("A ledger already exists at the target path.");
+                }
+            } else if (!Files.isRegularFile(ledgerPath, LinkOption.NOFOLLOW_LINKS)
+                    || !Arrays.equals(savedBytes, Files.readAllBytes(ledgerPath))) {
+                throw new IOException("The audit ledger changed on disk; preserving the current file.");
             }
-            mapper.writeValue(activeLedgerFile, chain);
-        } catch (Exception e) {
-            System.err.println("AuditBlockchain: Failed to save ledger to disk: " + e.getMessage());
+
+            byte[] encoded = mapper.writeValueAsBytes(proposed);
+            Path folder = ledgerPath.getParent();
+            Files.createDirectories(folder);
+            temp = Files.createTempFile(folder, ".aegis-ledger-", ".tmp");
+            Files.write(temp, encoded);
+            try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.WRITE)) {
+                channel.force(true);
+            }
+            Files.move(temp, ledgerPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            savedBytes = encoded;
+        } catch (IOException | SecurityException ex) {
+            throw new AuditPersistenceException("Audit entry was not saved: " + ex.getMessage(), ex);
+        } finally {
+            if (temp != null) {
+                try {
+                    Files.deleteIfExists(temp);
+                } catch (IOException | SecurityException ignored) {
+                    // Cleanup failure must not mask the original write failure.
+                }
+            }
         }
     }
 }

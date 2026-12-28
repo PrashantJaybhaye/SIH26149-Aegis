@@ -179,20 +179,7 @@ public class AegisUiComponents {
         container.setAlignment(Pos.CENTER_LEFT);
 
         Canvas logoCanvas = new Canvas(24, 24);
-        GraphicsContext gc = logoCanvas.getGraphicsContext2D();
-
-        double iconTargetSize = 22.0;
-        double scale = iconTargetSize / 512.0;
-        gc.save();
-        gc.translate(1.0, 1.0);
-        gc.scale(scale, scale);
-        gc.setFill(Color.web("#0071e3"));
-        gc.setFillRule(FillRule.EVEN_ODD);
-        gc.beginPath();
-        gc.appendSVGPath(APP_ICON_PATH_1);
-        gc.appendSVGPath(APP_ICON_PATH_2);
-        gc.fill();
-        gc.restore();
+        drawBlueFox(logoCanvas.getGraphicsContext2D(), 24);
 
         HBox textAndBadge = new HBox(6);
         textAndBadge.setAlignment(Pos.CENTER_LEFT);
@@ -216,37 +203,27 @@ public class AegisUiComponents {
      */
     public static Image createAppIconImage(int size) {
         Canvas c = new Canvas(size, size);
-        GraphicsContext gc = c.getGraphicsContext2D();
+        drawBlueFox(c.getGraphicsContext2D(), size);
 
-        double radius = size * 0.23;
-        LinearGradient bgGrad = new LinearGradient(0, 0, 0, size, false, CycleMethod.NO_CYCLE,
-                new Stop(0.0, Color.web("#007aff")),
-                new Stop(1.0, Color.web("#0051ba")));
-        gc.setFill(bgGrad);
-        gc.fillRoundRect(0, 0, size, size, radius, radius);
+        SnapshotParameters sp = new SnapshotParameters();
+        sp.setFill(Color.TRANSPARENT);
+        return c.snapshot(sp, null);
+    }
 
-        gc.setStroke(Color.color(1, 1, 1, 0.35));
-        gc.setLineWidth(Math.max(1.0, size * 0.03));
-        gc.strokeRoundRect(0.5, 0.5, size - 1.0, size - 1.0, radius, radius);
-
-        double emblemSize = size * 0.62;
-        double offset = (size - emblemSize) / 2.0;
-        double scale = emblemSize / 512.0;
-
+    private static void drawBlueFox(GraphicsContext gc, double size) {
+        // Match the header's 22px emblem on a 24px transparent canvas.
+        double offset = size / 24.0;
+        double scale = (size - 2 * offset) / 512.0;
         gc.save();
         gc.translate(offset, offset);
         gc.scale(scale, scale);
-        gc.setFill(Color.WHITE);
+        gc.setFill(Color.web("#0071e3"));
         gc.setFillRule(FillRule.EVEN_ODD);
         gc.beginPath();
         gc.appendSVGPath(APP_ICON_PATH_1);
         gc.appendSVGPath(APP_ICON_PATH_2);
         gc.fill();
         gc.restore();
-
-        SnapshotParameters sp = new SnapshotParameters();
-        sp.setFill(Color.TRANSPARENT);
-        return c.snapshot(sp, null);
     }
 
     /**
