@@ -16,6 +16,7 @@ import com.aegis.util.HashUtil;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Scanner;
@@ -124,69 +125,60 @@ public class Main {
     }
 
     private static void runDriveEraser(Scanner scanner) {
-        List<StorageDevice> devices = StorageDetector.detectDevices();
-        if (devices.isEmpty()) {
-            System.out.println("No devices detected.");
-            return;
-        }
-
-        System.out.println("\n--- SECURE DRIVE ERASER ---");
-        for (int i = 0; i < devices.size(); i++) {
-            System.out.printf(" %d. %s%n", i + 1, devices.get(i));
-        }
-        System.out.print("Select drive number to wipe: ");
+        System.out.print("Enter path to a disposable disk image (.img or .raw): ");
+        if (!scanner.hasNextLine()) return;
         try {
-            int idx = Integer.parseInt(scanner.nextLine().trim()) - 1;
-            if (idx >= 0 && idx < devices.size()) {
-                StorageDevice dev = devices.get(idx);
-                if (dev.isProtectedSystemDrive()) {
-                    System.err.println("SAFETY LOCK: Refusing to wipe OS System Drive (" + dev.getDevicePath() + ")");
-                    return;
+            Path image = DriveEraser.requireDiskImage(scanner.nextLine().trim()).toAbsolutePath();
+            long size = Files.size(image);
+            if (size == 0) {
+                System.err.println("Select a nonempty disk image.");
+                return;
+            }
+            StorageDevice dev = new StorageDevice(image.toString(), image.getFileName().toString(),
+                    "IMG-" + size, size, 512, "Forensic Disk Image", false);
+
+            System.out.print("Select Standard (1: NIST 800-88 Clear, 2: DoD 5220.22-M 3-Pass, 3: Zero Fill): ");
+            String stdChoice = scanner.nextLine().trim();
+            SanitizationStandard std;
+            if ("2".equals(stdChoice)) {
+                std = SanitizationStandard.DOD_5220_22_M;
+            } else if ("3".equals(stdChoice)) {
+                std = SanitizationStandard.ZERO_FILL;
+            } else {
+                std = SanitizationStandard.NIST_800_88_CLEAR;
+            }
+
+            System.out.printf("CONFIRMATION: Are you sure you want to PERMANENTLY WIPE %s using %s? (type 'WIPE' to proceed): ",
+                    dev.getDevicePath(), std.getDisplayName());
+            String confirm = scanner.nextLine().trim();
+            if (confirm.equalsIgnoreCase("WIPE")) {
+                final double[] lastEntropy = new double[]{-1.0};
+                boolean success = DriveEraser.sanitizeDrive(dev, std, (pass, totalPasses, bytes, total, entropy, pattern) -> {
+                    double pct = total > 0 ? (double) bytes / total * 100 : 0.0;
+                    lastEntropy[0] = entropy;
+                    System.out.printf("\r[PROGRESS] %s | Pass %d/%d: %.1f%% | Entropy: %.4f bits/byte",
+                            pattern, pass, totalPasses, pct, entropy);
+                });
+
+                System.out.println("\nErasure status: " + (success ? "SUCCESSFUL" : "FAILED"));
+
+                if (success) {
+                    String verifyHash = HashUtil.calculateSHA256(dev.getDevicePath() + "|" + std.name() + "|" + System.currentTimeMillis());
+                    AuditBlockchain.getInstance().recordAuditBlock(
+                            "DATA_SANITIZATION",
+                            dev.getModel(),
+                            std.getDisplayName(),
+                            verifyHash,
+                            "Sanitized " + dev.getFormattedSize() + " (last entropy: " + String.format("%.4f", Math.max(0.0, lastEntropy[0])) + " bits/byte)"
+                    );
+                    File certDir = new File("reports");
+                    ReportGenerator.generateSanitizationCertificate(dev, std, verifyHash, certDir, lastEntropy[0]);
                 }
-
-                System.out.print("Select Standard (1: NIST 800-88 Clear, 2: DoD 5220.22-M 3-Pass, 3: Zero Fill): ");
-                String stdChoice = scanner.nextLine().trim();
-                SanitizationStandard std;
-                if ("2".equals(stdChoice)) {
-                    std = SanitizationStandard.DOD_5220_22_M;
-                } else if ("3".equals(stdChoice)) {
-                    std = SanitizationStandard.ZERO_FILL;
-                } else {
-                    std = SanitizationStandard.NIST_800_88_CLEAR;
-                }
-
-                System.out.printf("CONFIRMATION: Are you sure you want to PERMANENTLY WIPE %s using %s? (type 'WIPE' to proceed): ",
-                        dev.getDevicePath(), std.getDisplayName());
-                String confirm = scanner.nextLine().trim();
-                if (confirm.equalsIgnoreCase("WIPE")) {
-                    final double[] lastEntropy = new double[]{-1.0};
-                    boolean success = DriveEraser.sanitizeDrive(dev, std, (pass, totalPasses, bytes, total, entropy, pattern) -> {
-                        double pct = total > 0 ? (double) bytes / total * 100 : 0.0;
-                        lastEntropy[0] = entropy;
-                        System.out.printf("\r[PROGRESS] %s | Pass %d/%d: %.1f%% | Entropy: %.4f bits/byte",
-                                pattern, pass, totalPasses, pct, entropy);
-                    });
-
-                    System.out.println("\nErasure status: " + (success ? "SUCCESSFUL" : "FAILED"));
-
-                    if (success) {
-                        String verifyHash = HashUtil.calculateSHA256(dev.getDevicePath() + "|" + std.name() + "|" + System.currentTimeMillis());
-                        AuditBlockchain.getInstance().recordAuditBlock(
-                                "DATA_SANITIZATION",
-                                dev.getModel(),
-                                std.getDisplayName(),
-                                verifyHash,
-                                "Sanitized " + dev.getFormattedSize() + " (last entropy: " + String.format("%.4f", Math.max(0.0, lastEntropy[0])) + " bits/byte)"
-                        );
-                        File certDir = new File("reports");
-                        ReportGenerator.generateSanitizationCertificate(dev, std, verifyHash, certDir, lastEntropy[0]);
-                    }
-                } else {
-                    System.out.println("\n[ABORTED] Wipe operation cancelled. Confirmation text did not match 'WIPE'.");
-                }
+            } else {
+                System.out.println("\n[ABORTED] Wipe operation cancelled. Confirmation text did not match 'WIPE'.");
             }
         } catch (Exception e) {
-            System.err.println("Invalid selection.");
+            System.err.println("Disk image operation failed: " + e.getMessage());
         }
     }
 

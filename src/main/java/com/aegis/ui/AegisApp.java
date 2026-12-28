@@ -2896,7 +2896,7 @@ public class AegisApp extends Application {
         resultsHeaderTitle.setText("Recovery Results");
         int found = carvedFileList.size();
         String count = found + (found == 1 ? " file found" : " files found");
-        resultsHeaderSubtitle.setText(selectedDevice == null ? count : selectedDevice.getModel() + "  |  " + count);
+        resultsHeaderSubtitle.setText(resultsSourceDevice == null ? count : resultsSourceDevice.getModel() + "  |  " + count);
         contentArea.getChildren().clear();
         contentArea.getChildren().add(resultsViewPane);
     }
@@ -3115,7 +3115,7 @@ public class AegisApp extends Application {
         isScanPaused = false;
         isScanCancelled = false;
 
-        showScanningView("Scanning \"" + (selectedDevice != null ? selectedDevice.getModel() : sourcePath) + "\"",
+        showScanningView("Scanning \"" + sourceDevice.getModel() + "\"",
                 "0% complete — Searching raw sectors for file signatures", false);
 
         carvedFileList.clear();
@@ -3304,8 +3304,10 @@ public class AegisApp extends Application {
             return;
         }
 
-        if (selectedDevice == null) {
-            selectedDevice = new StorageDevice("Forensic_Media", "Recovered Raw Storage", "SIH-CARVE-01", 0, 512, "Synthetic", false);
+        StorageDevice source = resultsSourceDevice;
+        if (source == null) {
+            showAlert("Missing scan source", "Run the scan again before exporting evidence.");
+            return;
         }
 
         String destPathStr = destinationPathField.getText().trim();
@@ -3317,7 +3319,7 @@ public class AegisApp extends Application {
         try {
             var destination = java.nio.file.Path.of(destPathStr);
             if (com.aegis.carver.RecoveryDestinationGuard.isOnSourceDisk(
-                    resultsSourceDevice, destination, masterDeviceList) && !confirmSourceDiskSave()) {
+                    source, destination, masterDeviceList) && !confirmSourceDiskSave()) {
                 return;
             }
             var paths = selectedFiles.stream().map(cf -> java.nio.file.Path.of(cf.getOutputFilePath())).toList();
@@ -3339,14 +3341,14 @@ public class AegisApp extends Application {
         // 2. Record to Immutable Blockchain Ledger
         AuditBlockchain.Block block = AuditBlockchain.getInstance().recordAuditBlock(
                 "EVIDENCE_RECOVERY",
-                selectedDevice.getModel(),
+                source.getModel(),
                 "Raw Sector Magic-Byte Carving",
                 evidenceMerkleHash,
                 copiedCount + " of " + selectedFiles.size() + " forensic file(s) recovered to " + destDir.getAbsolutePath()
         );
 
         // 3. Generate Official PDF Certificate of Evidence Recovery
-        File cert = ReportGenerator.generateRecoveryCertificate(selectedDevice, selectedFiles, block.getHash(), new File("reports"));
+        File cert = ReportGenerator.generateRecoveryCertificate(source, selectedFiles, block.getHash(), new File("reports"));
         refreshReports();
         log("[BLOCKCHAIN & CERTIFICATE] Recovery committed to Block #" + block.getIndex() + " | PDF: " + (cert != null ? cert.getName() : "None"));
 
@@ -3355,7 +3357,7 @@ public class AegisApp extends Application {
         String sz = FormatUtil.formatBytes(totalSize);
 
         // 4. Transition to Step 4 Success Screen
-        showRecoveryComplete(copiedCount, sz, selectedDevice.getModel(), destDir, cert, block);
+        showRecoveryComplete(copiedCount, sz, source.getModel(), destDir, cert, block);
     }
 
     // =========================================================================

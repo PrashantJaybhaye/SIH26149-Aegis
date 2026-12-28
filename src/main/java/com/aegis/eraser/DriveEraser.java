@@ -101,7 +101,7 @@ public class DriveEraser {
         }
     }
 
-    private static Path requireDiskImage(String value) {
+    public static Path requireDiskImage(String value) {
         if (value == null || value.isBlank() || value.startsWith("\\") || value.startsWith("//")) {
             throw new IllegalArgumentException("Select a local .img or .raw disk-image file.");
         }
