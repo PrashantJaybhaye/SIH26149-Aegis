@@ -15,6 +15,7 @@ public final class HashUtil {
 
     private static final String SHA_256 = "SHA-256";
     private static final int BUFFER_SIZE = 65536; // 64 KB read buffer
+    private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
 
     private HashUtil() {
         // Prevent instantiation of utility class
@@ -83,10 +84,12 @@ public final class HashUtil {
         if (bytes == null) {
             return "";
         }
-        StringBuilder hexString = new StringBuilder(bytes.length * 2);
-        for (byte b : bytes) {
-            hexString.append(String.format("%02x", b));
+        char[] hexChars = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            hexChars[i * 2] = HEX_DIGITS[v >>> 4];
+            hexChars[i * 2 + 1] = HEX_DIGITS[v & 0x0F];
         }
-        return hexString.toString();
+        return new String(hexChars);
     }
 }

@@ -85,8 +85,61 @@ class FileCarverTest {
     @DisplayName("Should normalize Windows drive letters to block device handles")
     void testNormalizeDevicePath() {
         assertEquals("\\\\.\\PhysicalDrive0", FileCarver.normalizeDevicePath("\\\\.\\PhysicalDrive0"));
+        assertEquals("\\\\.\\E:", FileCarver.normalizeDevicePath("\\\\.\\E:\\"));
         assertNull(FileCarver.normalizeDevicePath(null));
         assertEquals("", FileCarver.normalizeDevicePath(""));
     }
-}
 
+    @Test
+    @DisplayName("Should generate synthetic evidence disk and recover multiple embedded signatures")
+    void testGenerateAndCarveSyntheticDisk(@TempDir Path tempDir) throws IOException {
+        File rawImg = tempDir.resolve("synthetic.raw").toFile();
+        FileCarver.generateSyntheticEvidenceDisk(rawImg);
+        assertTrue(rawImg.exists());
+        assertEquals(10L * 1024 * 1024, rawImg.length());
+
+        File outDir = tempDir.resolve("out").toFile();
+        List<CarvedFile> carved = FileCarver.carveDevice(rawImg.getAbsolutePath(), outDir);
+        assertTrue(carved.size() >= 6,
+                "Expected all 6 embedded sample files to be carved (found: " + carved.size() + " -> " + carved + ")");
+    }
+
+    @Test
+    void sampleDiskRecoversADecodablePreview(@TempDir Path tempDir) throws IOException {
+        var raw = FileCarver.generateSyntheticEvidenceDisk(tempDir.resolve("sample.raw").toFile());
+        var carved = FileCarver.carveDevice(raw.getAbsolutePath(), tempDir.resolve("out").toFile());
+        assertEquals(6, carved.size());
+        var jpeg = carved.stream().filter(item -> ".jpg".equals(item.getExtension())).findFirst().orElseThrow();
+        assertTrue(jpeg.isIntact());
+        var image = javax.imageio.ImageIO.read(new File(jpeg.getOutputFilePath()));
+        assertNotNull(image);
+        assertEquals(480, image.getWidth());
+        assertEquals(260, image.getHeight());
+    }
+    @Test
+    void unreadableSourceDoesNotCreateOutputOrCopyVisibleFiles(@TempDir Path tempDir) throws IOException {
+        var existing = java.nio.file.Files.writeString(tempDir.resolve("visible.txt"), "Not raw evidence");
+        var output = tempDir.resolve("out");
+        assertThrows(IOException.class, () -> FileCarver.carveDevice(
+                tempDir.resolve("missing.raw").toString(), output.toFile()));
+        assertFalse(java.nio.file.Files.exists(output));
+        assertEquals("Not raw evidence", java.nio.file.Files.readString(existing));
+    }
+
+    @Test
+    void emptyImageFailsWithoutEmittingCompletion(@TempDir Path tempDir) throws IOException {
+        var image = java.nio.file.Files.createFile(tempDir.resolve("empty.raw"));
+        java.util.ArrayList<String> progress = new java.util.ArrayList<>();
+        assertThrows(IOException.class, () -> FileCarver.carveDevice(image.toString(),
+                tempDir.resolve("out").toFile(), (phase, a, b, c, d, e, f, g) -> progress.add(phase)));
+        assertFalse(progress.contains("Scan complete"));
+    }
+
+    @Test
+    void unavailableOutputIsReportedAsFailure(@TempDir Path tempDir) throws IOException {
+        var image = FileCarver.generateSyntheticEvidenceDisk(tempDir.resolve("sample.raw").toFile());
+        var output = java.nio.file.Files.writeString(tempDir.resolve("not-a-directory"), "Keep me");
+        assertThrows(IOException.class, () -> FileCarver.carveDevice(image.getPath(), output.toFile()));
+        assertEquals("Keep me", java.nio.file.Files.readString(output));
+    }
+}

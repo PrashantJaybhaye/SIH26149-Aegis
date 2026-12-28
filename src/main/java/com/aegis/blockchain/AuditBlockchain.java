@@ -108,17 +108,24 @@ public class AuditBlockchain {
         }
     }
 
-    private AuditBlockchain() {
+    private AuditBlockchain(File ledgerFile) {
         this.mapper = new ObjectMapper();
         this.mapper.enable(SerializationFeature.INDENT_OUTPUT);
-        this.activeLedgerFile = new File(LEDGER_PATH);
+        this.activeLedgerFile = ledgerFile != null ? ledgerFile : new File(LEDGER_PATH);
         this.chain = new ArrayList<>();
         loadChainFromDisk();
     }
 
+    /**
+     * Creates an isolated ledger instance backed by a custom file (useful for automated tests).
+     */
+    public static AuditBlockchain createIsolatedInstance(File ledgerFile) {
+        return new AuditBlockchain(ledgerFile);
+    }
+
     public static synchronized AuditBlockchain getInstance() {
         if (instance == null) {
-            instance = new AuditBlockchain();
+            instance = new AuditBlockchain(new File(LEDGER_PATH));
         }
         return instance;
     }
@@ -202,16 +209,29 @@ public class AuditBlockchain {
      * @return true if all blocks are valid and unmodified; false if tampering is detected
      */
     public synchronized boolean isChainValid() {
+        if (chain == null || chain.isEmpty()) {
+            return false;
+        }
+
+        // Verify genesis block integrity as well
+        Block genesis = chain.get(0);
+        if (genesis.getHash() == null || !genesis.getHash().equals(genesis.calculateHash())) {
+            return false;
+        }
+        if (!ZERO_HASH.equals(genesis.getPreviousHash())) {
+            return false;
+        }
+
         for (int i = 1; i < chain.size(); i++) {
             Block current = chain.get(i);
             Block previous = chain.get(i - 1);
 
-            // 1. Verify block hash integrity
+            if (current.getHash() == null || current.getPreviousHash() == null) {
+                return false;
+            }
             if (!current.getHash().equals(current.calculateHash())) {
                 return false;
             }
-
-            // 2. Verify chain linkage pointer
             if (!current.getPreviousHash().equals(previous.getHash())) {
                 return false;
             }

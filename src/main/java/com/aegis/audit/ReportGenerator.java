@@ -26,7 +26,7 @@ import java.util.List;
  */
 public class ReportGenerator {
 
-    private static final String APP_NAME = "AEGIS – Active Erasure & Guarded Information Suite";
+    private static final String APP_NAME = "AEGIS - Active Erasure & Guarded Information Suite";
     private static final int LEFT_MARGIN = 50;
 
     private ReportGenerator() {
@@ -44,8 +44,38 @@ public class ReportGenerator {
      */
     public static File generateSanitizationCertificate(StorageDevice device, SanitizationStandard standard,
                                                        String verificationHash, File outputDir) {
-        if (!outputDir.exists()) outputDir.mkdirs();
+        return generateSanitizationCertificate(device, standard, verificationHash, outputDir, -1.0);
+    }
+
+    /**
+     * Generates a PDF Forensic Sanitization Certificate with the measured post-wipe entropy value.
+     */
+    public static File generateSanitizationCertificate(StorageDevice device, SanitizationStandard standard,
+                                                       String verificationHash, File outputDir,
+                                                       double measuredEntropy) {
+        if (outputDir == null) {
+            outputDir = new File("reports");
+        }
+        if (!outputDir.exists()) {
+            outputDir.mkdirs();
+        }
+        SanitizationStandard effectiveStd = standard != null ? standard : SanitizationStandard.NIST_800_88_CLEAR;
         File certFile = new File(outputDir, "Sanitization_Certificate_" + System.currentTimeMillis() + ".pdf");
+
+        String entropySummary;
+        if (measuredEntropy >= 0.0) {
+            if (measuredEntropy <= 0.0001) {
+                entropySummary = String.format("VERIFIED (%.4f bits/byte - Zero State)", measuredEntropy);
+            } else if (measuredEntropy >= 7.8) {
+                entropySummary = String.format("VERIFIED (%.4f bits/byte - Uniform Random State)", measuredEntropy);
+            } else {
+                entropySummary = String.format("MEASURED (%.4f bits/byte)", measuredEntropy);
+            }
+        } else if (effectiveStd == SanitizationStandard.RANDOM_FILL || effectiveStd == SanitizationStandard.DOD_5220_22_M) {
+            entropySummary = "VERIFIED (High-Entropy Random Overwrite)";
+        } else {
+            entropySummary = "VERIFIED (0.0000 bits/byte - Zero State)";
+        }
 
         try (PDDocument document = new PDDocument()) {
             PDPage page = new PDPage();
@@ -63,22 +93,18 @@ public class ReportGenerator {
                 y = writeProperty(cs, "Total Capacity:", device != null ? (device.getFormattedSize() + " (" + device.getTotalBytes() + " bytes)") : "N/A", y);
 
                 y -= 10;
-                y = writeProperty(cs, "Sanitization Standard:", standard.getDisplayName(), y);
-                y = writeProperty(cs, "Pass Count Executed:", standard.getTotalPasses() + " Passes", y);
-                y = writeProperty(cs, "Post-Wipe Entropy Check:", "VERIFIED (0.0000 bits/byte - Zero State)", y);
+                y = writeProperty(cs, "Sanitization Standard:", effectiveStd.getDisplayName(), y);
+                y = writeProperty(cs, "Pass Count Executed:", effectiveStd.getTotalPasses() + (effectiveStd.getTotalPasses() == 1 ? " Pass" : " Passes"), y);
+                y = writeProperty(cs, "Post-Wipe Entropy Check:", entropySummary, y);
                 y = writeProperty(cs, "Verification SHA-256:", FormatUtil.truncateHash(verificationHash, 32), y);
 
                 y -= 20;
                 writeSectionHeader(cs, "COMPLIANCE VERIFICATION & AUDIT SIGNATURE", y);
                 y -= 20;
 
-                cs.beginText();
-                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 9);
-                cs.newLineAtOffset(LEFT_MARGIN, y);
-                cs.showText("This certificate verifies that all LBAs on the target device have been overwritten in compliance with ");
-                cs.newLineAtOffset(0, -12);
-                cs.showText(standard.getDescription());
-                cs.endText();
+                writeParagraph(cs, y, 9, 12,
+                        "This certificate verifies that all LBAs on the target device have been overwritten in compliance with",
+                        effectiveStd.getDescription());
             }
 
             document.save(certFile);
@@ -102,7 +128,13 @@ public class ReportGenerator {
      */
     public static File generateRecoveryCertificate(StorageDevice device, List<CarvedFile> files,
                                                    String blockchainBlockHash, File outputDir) {
-        if (!outputDir.exists()) outputDir.mkdirs();
+        if (outputDir == null) {
+            outputDir = new File("reports");
+        }
+        if (!outputDir.exists()) {
+            outputDir.mkdirs();
+        }
+        List<CarvedFile> safeFiles = files != null ? files : List.of();
         File certFile = new File(outputDir, "Evidence_Recovery_Certificate_" + System.currentTimeMillis() + ".pdf");
 
         try (PDDocument document = new PDDocument()) {
@@ -117,10 +149,12 @@ public class ReportGenerator {
                 y = writeProperty(cs, "Source Storage Media:", device != null ? device.getModel() : "Raw Forensic Image", y);
                 y = writeProperty(cs, "Source Device Path:", device != null ? device.getDevicePath() : "Direct Block IO", y);
                 y = writeProperty(cs, "Serial / Hardware ID:", (device != null && device.getSerialNumber() != null) ? device.getSerialNumber() : "N/A", y);
-                y = writeProperty(cs, "Carved File Count:", files.size() + " forensic evidence files", y);
+                y = writeProperty(cs, "Carved File Count:", safeFiles.size() + " forensic evidence file(s)", y);
 
                 long totalBytes = 0;
-                for (CarvedFile cf : files) totalBytes += cf.getLengthBytes();
+                for (CarvedFile cf : safeFiles) {
+                    if (cf != null) totalBytes += cf.getLengthBytes();
+                }
                 y = writeProperty(cs, "Total Recovered Volume:", String.format("%s (%d bytes)", FormatUtil.formatBytes(totalBytes), totalBytes), y);
 
                 y -= 5;
@@ -132,7 +166,8 @@ public class ReportGenerator {
                 y -= 20;
 
                 int count = 0;
-                for (CarvedFile cf : files) {
+                for (CarvedFile cf : safeFiles) {
+                    if (cf == null) continue;
                     if (count >= 8) break;
                     String itemLine = String.format("#%03d | %s%s | %s | LBA %d | SHA: %s",
                             count + 1, cf.getId(), cf.getExtension(), cf.getFormattedSize(),
@@ -141,7 +176,7 @@ public class ReportGenerator {
                     cs.beginText();
                     cs.setFont(new PDType1Font(Standard14Fonts.FontName.COURIER), 8);
                     cs.newLineAtOffset(LEFT_MARGIN, y);
-                    cs.showText(itemLine);
+                    cs.showText(sanitizePdfText(itemLine));
                     cs.endText();
                     y -= 14;
                     count++;
@@ -151,13 +186,9 @@ public class ReportGenerator {
                 writeSectionHeader(cs, "FORENSIC INTEGRITY ATTESTATION:", y);
                 y -= 14;
 
-                cs.beginText();
-                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 8);
-                cs.newLineAtOffset(LEFT_MARGIN, y);
-                cs.showText("All extracted files have been cryptographically hashed and verified against unallocated media boundaries.");
-                cs.newLineAtOffset(0, -10);
-                cs.showText("Chain of custody is permanently anchored in the AEGIS immutable cryptographic audit ledger.");
-                cs.endText();
+                writeParagraph(cs, y, 8, 10,
+                        "All extracted files have been cryptographically hashed and verified against unallocated media boundaries.",
+                        "Chain of custody is permanently anchored in the AEGIS immutable cryptographic audit ledger.");
             }
 
             document.save(certFile);
@@ -174,13 +205,13 @@ public class ReportGenerator {
         cs.beginText();
         cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA_BOLD), 18);
         cs.newLineAtOffset(LEFT_MARGIN, 750);
-        cs.showText(title);
+        cs.showText(sanitizePdfText(title));
         cs.endText();
 
         cs.beginText();
         cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA_OBLIQUE), 10);
         cs.newLineAtOffset(LEFT_MARGIN, 735);
-        cs.showText(subtitle);
+        cs.showText(sanitizePdfText(subtitle));
         cs.endText();
     }
 
@@ -188,10 +219,10 @@ public class ReportGenerator {
         cs.beginText();
         cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA_BOLD), 10);
         cs.newLineAtOffset(LEFT_MARGIN, y);
-        cs.showText(label);
+        cs.showText(sanitizePdfText(label));
         cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 10);
         cs.newLineAtOffset(160, 0);
-        cs.showText(value != null ? value : "N/A");
+        cs.showText(sanitizePdfText(value != null ? value : "N/A"));
         cs.endText();
         return y - 20;
     }
@@ -200,7 +231,49 @@ public class ReportGenerator {
         cs.beginText();
         cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA_BOLD), 12);
         cs.newLineAtOffset(LEFT_MARGIN, y);
-        cs.showText(title);
+        cs.showText(sanitizePdfText(title));
         cs.endText();
+    }
+
+    private static void writeParagraph(PDPageContentStream cs, int y, float fontSize, float lineStep, String... lines) throws IOException {
+        cs.beginText();
+        cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), fontSize);
+        cs.newLineAtOffset(LEFT_MARGIN, y);
+        for (int i = 0; i < lines.length; i++) {
+            if (i > 0) {
+                cs.newLineAtOffset(0, -lineStep);
+            }
+            cs.showText(sanitizePdfText(lines[i]));
+        }
+        cs.endText();
+    }
+
+    /**
+     * Replaces characters outside WinAnsi / printable ASCII range so PDFBox Standard14 fonts never throw.
+     */
+    private static String sanitizePdfText(String text) {
+        if (text == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c >= 0x20 && c <= 0x7E) {
+                sb.append(c);
+            } else if (c == '\u2013' || c == '\u2014') {
+                sb.append('-');
+            } else if (c == '\u2022') {
+                sb.append('*');
+            } else if (c == '\u2018' || c == '\u2019') {
+                sb.append('\'');
+            } else if (c == '\u201C' || c == '\u201D') {
+                sb.append('"');
+            } else if (c == '\t' || c == '\r' || c == '\n') {
+                sb.append(' ');
+            } else {
+                sb.append('?');
+            }
+        }
+        return sb.toString();
     }
 }

@@ -1,7 +1,9 @@
 package com.aegis;
 
 import com.aegis.audit.ReportGenerator;
+import com.aegis.blockchain.AuditBlockchain;
 import com.aegis.carver.FileCarver;
+import com.aegis.carver.RecoveryDestinationGuard;
 import com.aegis.eraser.DriveEraser;
 import com.aegis.eraser.FileEraser;
 import com.aegis.model.CarvedFile;
@@ -13,7 +15,8 @@ import com.aegis.util.FormatUtil;
 import com.aegis.util.HashUtil;
 
 import java.io.File;
-import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Scanner;
 
@@ -62,14 +65,15 @@ public class Main {
         while (true) {
             System.out.println("\n--- MAIN MENU ---");
             System.out.println("1. Detect & List Connected Storage Drives (Block Level)");
-            System.out.println("2. Run Secure Drive Eraser (NIST 800-88 / DoD 5220.22-M)");
-            System.out.println("3. Run Selective File & Slack Space Eraser");
+            System.out.println("2. Overwrite a disposable disk image");
+            System.out.println("3. Overwrite one selected file");
             System.out.println("4. Run Advanced File Carving & Recovery (Raw Sector Scanner)");
             System.out.println("5. Run End-to-End System Demonstration (Mock Disk Image Test)");
             System.out.println("6. Launch Graphical Desktop App (JavaFX GUI)");
             System.out.println("7. Exit");
             System.out.print("Select Option [1-7]: ");
 
+            if (!scanner.hasNextLine()) return;
             String choice = scanner.nextLine().trim();
 
             switch (choice) {
@@ -135,7 +139,7 @@ public class Main {
             int idx = Integer.parseInt(scanner.nextLine().trim()) - 1;
             if (idx >= 0 && idx < devices.size()) {
                 StorageDevice dev = devices.get(idx);
-                if (dev.isSystemDrive()) {
+                if (dev.isProtectedSystemDrive()) {
                     System.err.println("SAFETY LOCK: Refusing to wipe OS System Drive (" + dev.getDevicePath() + ")");
                     return;
                 }
@@ -155,17 +159,28 @@ public class Main {
                         dev.getDevicePath(), std.getDisplayName());
                 String confirm = scanner.nextLine().trim();
                 if (confirm.equalsIgnoreCase("WIPE")) {
+                    final double[] lastEntropy = new double[]{-1.0};
                     boolean success = DriveEraser.sanitizeDrive(dev, std, (pass, totalPasses, bytes, total, entropy, pattern) -> {
-                        double pct = (double) bytes / total * 100;
+                        double pct = total > 0 ? (double) bytes / total * 100 : 0.0;
+                        lastEntropy[0] = entropy;
                         System.out.printf("\r[PROGRESS] %s | Pass %d/%d: %.1f%% | Entropy: %.4f bits/byte",
                                 pattern, pass, totalPasses, pct, entropy);
                     });
 
                     System.out.println("\nErasure status: " + (success ? "SUCCESSFUL" : "FAILED"));
 
-                    // Generate Forensic PDF Certificate
-                    File certDir = new File("reports");
-                    ReportGenerator.generateSanitizationCertificate(dev, std, "a1b2c3d4e5f678901234567890abcdef", certDir);
+                    if (success) {
+                        String verifyHash = HashUtil.calculateSHA256(dev.getDevicePath() + "|" + std.name() + "|" + System.currentTimeMillis());
+                        AuditBlockchain.getInstance().recordAuditBlock(
+                                "DATA_SANITIZATION",
+                                dev.getModel(),
+                                std.getDisplayName(),
+                                verifyHash,
+                                "Sanitized " + dev.getFormattedSize() + " (last entropy: " + String.format("%.4f", Math.max(0.0, lastEntropy[0])) + " bits/byte)"
+                        );
+                        File certDir = new File("reports");
+                        ReportGenerator.generateSanitizationCertificate(dev, std, verifyHash, certDir, lastEntropy[0]);
+                    }
                 } else {
                     System.out.println("\n[ABORTED] Wipe operation cancelled. Confirmation text did not match 'WIPE'.");
                 }
@@ -188,53 +203,60 @@ public class Main {
     }
 
     private static void runFileCarving(Scanner scanner) {
-        System.out.print("\nEnter path to disk image file or drive (e.g., test_evidence.raw): ");
-        String path = scanner.nextLine().trim();
-
-        boolean isDeviceHandle = path.startsWith("\\\\.\\") || path.matches("^[a-zA-Z]:\\\\?$");
-        if (!isDeviceHandle) {
-            File source = new File(path);
-            if (!source.exists()) {
-                System.err.println("Source path does not exist: " + path);
-                return;
-            }
-            if (source.isDirectory()) {
-                String rootDrive = source.toPath().getRoot().toString().substring(0, 2);
-                System.out.println("[INFO] Folder directory path entered (" + path + "). Resolving to root volume " + rootDrive + " for raw sector carving...");
-                path = rootDrive;
-            }
+        System.out.print("\nEnter a disk-image file, Windows drive letter, or physical drive: ");
+        if (!scanner.hasNextLine()) return;
+        String input = scanner.nextLine().trim();
+        if (input.isBlank()) {
+            System.err.println("Scan not started: no source selected.");
+            return;
         }
-        if (path.matches("^[a-zA-Z]:$")) {
-            path = "\\\\.\\" + path;
-        } else if (path.matches("^[a-zA-Z]:\\\\$")) {
-            path = "\\\\.\\" + path.substring(0, 2);
-        }
-
-        File outputDir = new File("carved_output");
-        System.out.println("\n[MODULE 3] Starting Forensic Magic-Byte File Carving engine...");
-        List<CarvedFile> carved = FileCarver.carveDevice(path, outputDir, (phase, curSec, totSec, bytes, total, found, entropy, latest) -> {
-            String scannedStr = FormatUtil.formatBytes(bytes);
-            if (total > 0 && total != Long.MAX_VALUE) {
-                String totalStr = FormatUtil.formatBytes(total);
-                double pct = Math.min(100.0, (double) bytes / total * 100);
-                System.out.printf("\r[%s] Progress: %.1f%% (%s / %s) | Files Extracted: %d | Entropy: %.4f",
-                        phase, pct, scannedStr, totalStr, found, entropy);
+        String normalized = FileCarver.normalizeDevicePath(input);
+        StorageDevice source = new StorageDevice(normalized, "Scan source", null, 0, 512, "Unknown", false);
+        File output = new File("carved_output");
+        try {
+            if (normalized.startsWith("\\\\.\\")) {
+                String device = normalized.substring(4);
+                if (!device.matches("(?i:PhysicalDrive[0-9]+|[A-Z]:)")) {
+                    System.err.println("Scan not started: unsupported Windows device path.");
+                    return;
+                }
+                var result = RecoveryDestinationGuard.classifyScanLocation(
+                        source, output.toPath(), StorageDetector.detectDevices(true));
+                if (result != RecoveryDestinationGuard.ScanLocation.DIFFERENT_DISK) {
+                    String reason = result == RecoveryDestinationGuard.ScanLocation.SAME_DISK
+                            ? "Output is on the same physical disk as the source."
+                            : "Couldn't verify that the output is on a different physical disk.";
+                    System.err.println("Scan not started: " + reason
+                            + "\nRun Aegis from a working folder on another physical drive.\nOutput: "
+                            + output.getAbsolutePath());
+                    return;
+                }
             } else {
-                System.out.printf("\r[%s] Scanned: %s | Files Extracted: %d | Entropy: %.4f", phase, scannedStr, found, entropy);
+                Path image = Path.of(input).toAbsolutePath().normalize();
+                source = new StorageDevice(image.toString(), "Disk image", null, 0, 512, "Image", false);
+                if (!RecoveryDestinationGuard.isFileImage(source)) {
+                    System.err.println("Scan not started: choose an existing disk-image file, not a folder.");
+                    return;
+                }
             }
-        });
 
-        System.out.println("\n\n=========================================================================");
-        System.out.printf("  [SUCCESS] PHYSICAL HARDWARE SCAN COMPLETED! Extracted %d File(s)%n", carved.size());
-        System.out.println("=========================================================================");
-
-        System.out.println("\n--- CARVED EVIDENCE MANIFEST ---");
-        if (carved.isEmpty()) {
-            System.out.println("No unallocated or intact file signatures detected.");
-        } else {
-            for (CarvedFile cf : carved) {
-                System.out.println(" - " + cf);
+            System.out.println("\nScanning raw sectors...");
+            List<CarvedFile> carved = FileCarver.carveDevice(source.getDevicePath(), output,
+                    (phase, current, sectors, bytes, total, count, entropy, latest) -> {
+                        if (latest != null) {
+                            System.out.printf("  Found %s%s after scanning %s%n",
+                                    latest.getId(), latest.getExtension(), FormatUtil.formatBytes(bytes));
+                        }
+                    });
+            System.out.printf("Scan complete. %d file(s) found.%n", carved.size());
+            if (carved.isEmpty()) {
+                System.out.println("No supported file signatures found.");
+            } else {
+                for (CarvedFile file : carved) System.out.println(" - " + file);
             }
+        } catch (IOException | IllegalArgumentException | SecurityException e) {
+            System.err.println("Scan failed: " + e.getMessage()
+                    + "\nAny files already written to " + output.getAbsolutePath() + " are partial results.");
         }
     }
 
@@ -244,30 +266,11 @@ public class Main {
         System.out.println("=========================================================================");
 
         try {
-            // 1. Create a 10MB Mock RAW Disk Image with Embedded JPEG and PDF evidence
-            File mockImage = new File("test_evidence.raw");
+            // 1. Create a 10MB Mock RAW Disk Image with Embedded Evidence
+            File mockImage = java.nio.file.Files.createTempFile("aegis-cli-demo-", ".raw").toFile();
+            mockImage.deleteOnExit();
             System.out.println("[STEP 1] Generating 10 MB Mock Forensic Raw Disk Image: " + mockImage.getAbsolutePath());
-            byte[] mockDisk = new byte[10 * 1024 * 1024];
-
-            // Embed JPEG Header & Footer in Disk Sector 100
-            byte[] jpegHeader = new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46};
-            byte[] jpegFooter = new byte[]{(byte) 0xFF, (byte) 0xD9};
-            int jpegOffset = 100 * 512;
-            System.arraycopy(jpegHeader, 0, mockDisk, jpegOffset, jpegHeader.length);
-            byte[] sampleData = "SAMPLE_IMAGE_DATA_BYTES_AEGIS".getBytes();
-            System.arraycopy(sampleData, 0, mockDisk, jpegOffset + 50, sampleData.length);
-            System.arraycopy(jpegFooter, 0, mockDisk, jpegOffset + 1024, jpegFooter.length);
-
-            // Embed PDF Header & Footer in Disk Sector 500
-            byte[] pdfHeader = "%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n".getBytes();
-            byte[] pdfFooter = "%%EOF\n".getBytes();
-            int pdfOffset = 500 * 512;
-            System.arraycopy(pdfHeader, 0, mockDisk, pdfOffset, pdfHeader.length);
-            System.arraycopy(pdfFooter, 0, mockDisk, pdfOffset + 2048, pdfFooter.length);
-
-            try (FileOutputStream fos = new FileOutputStream(mockImage)) {
-                fos.write(mockDisk);
-            }
+            FileCarver.generateSyntheticEvidenceDisk(mockImage);
 
             // 2. Perform File Carving on Raw Evidence
             System.out.println("\n[STEP 2] Running Advanced File Carving on Raw Disk Image...");
@@ -279,21 +282,36 @@ public class Main {
                 System.out.println("  [FOUND EVIDENCE] " + cf);
             }
 
-            // 3. Perform Sanitization Wiping of Evidence Image (NIST 800-88)
-            System.out.println("\n[STEP 3] Wiping Mock Disk Image using NIST SP 800-88 (Purge)...");
+            // 3. Perform Sanitization Wiping of Evidence Image (NIST SP 800-88 Clear)
+            System.out.println("\n[STEP 3] Wiping Mock Disk Image using NIST SP 800-88 Rev 1 (Clear)...");
             StorageDevice mockDev = new StorageDevice(mockImage.getAbsolutePath(), "Mock Synthetic Evidence Disk", "AEGIS-DEMO-001", mockImage.length(), 512, "Synthetic", false);
-            DriveEraser.sanitizeDrive(mockDev, SanitizationStandard.NIST_800_88_CLEAR, (pass, total, bytes, totalB, entropy, pattern) -> {
+            final double[] demoEntropy = new double[]{-1.0};
+            boolean wiped = DriveEraser.sanitizeDrive(mockDev, SanitizationStandard.NIST_800_88_CLEAR, (pass, total, bytes, totalB, entropy, pattern) -> {
+                demoEntropy[0] = entropy;
                 System.out.printf("\r  [WIPE PROGRESS] Pass %d/%d | Written: %s | Buffer Entropy: %.4f bits/byte",
                         pass, total, FormatUtil.formatBytes(bytes), entropy);
             });
 
-            // 4. Generate Cryptographic Audit Certificate
+            if (!wiped) {
+                System.err.println("\nDemo stopped: the sample image overwrite could not be verified. No report was created.");
+                return;
+            }
+
+            // 4. Generate a local demonstration report
             System.out.println("\n\n[STEP 4] Generating Tamper-Evident Forensic Audit Certificate PDF...");
+            String verifyHash = HashUtil.calculateSHA256(mockDev.getDevicePath() + "|" + wiped + "|" + System.currentTimeMillis());
+            AuditBlockchain.Block block = AuditBlockchain.getInstance().recordAuditBlock(
+                    "DEMO_BENCHMARK",
+                    mockDev.getModel(),
+                    SanitizationStandard.NIST_800_88_CLEAR.getDisplayName(),
+                    verifyHash,
+                    "Carved " + carved.size() + " file(s) and sanitized synthetic image (status: " + (wiped ? "VERIFIED" : "FAILED") + ")"
+            );
             File reportsDir = new File("reports");
             File pdfCert = ReportGenerator.generateSanitizationCertificate(mockDev, SanitizationStandard.NIST_800_88_CLEAR,
-                    HashUtil.calculateSHA256("AEGIS_PURGE_SUCCESS"), reportsDir);
+                    verifyHash, reportsDir, demoEntropy[0]);
             if (pdfCert != null) {
-                System.out.println("  [CERTIFICATE CREATED] " + pdfCert.getName());
+                System.out.println("  [CERTIFICATE CREATED] " + pdfCert.getName() + " | Blockchain Block #" + block.getIndex());
             }
 
             System.out.println("\n=========================================================================");

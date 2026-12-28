@@ -26,6 +26,11 @@ class FormatUtilTest {
         assertEquals("999", FormatUtil.formatCount(999));
         assertEquals("1,000", FormatUtil.formatCount(1000));
         assertEquals("12,345,678", FormatUtil.formatCount(12345678));
+
+        assertEquals("0", FormatUtil.formatCompactCount(-5));
+        assertEquals("950", FormatUtil.formatCompactCount(950));
+        assertEquals("1.2K", FormatUtil.formatCompactCount(1234));
+        assertEquals("2.5M", FormatUtil.formatCompactCount(2_500_000));
     }
 
     @Test

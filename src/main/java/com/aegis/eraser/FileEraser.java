@@ -49,13 +49,14 @@ public class FileEraser {
             }
             return false;
         }
+        SanitizationStandard effectiveStd = standard != null ? standard : SanitizationStandard.DOD_5220_22_M;
 
         long fileLength = file.length();
         long allocatedSize = ((fileLength + CLUSTER_SIZE - 1) / CLUSTER_SIZE) * CLUSTER_SIZE;
         long slackSpaceBytes = allocatedSize - fileLength;
 
         SecureRandom random = new SecureRandom();
-        int totalPasses = standard.getTotalPasses();
+        int totalPasses = effectiveStd.getTotalPasses();
         byte[] buffer = new byte[BUFFER_SIZE];
 
         try {
@@ -69,29 +70,38 @@ public class FileEraser {
 
                     while (written < fileLength) {
                         int chunkSize = (int) Math.min(buffer.length, fileLength - written);
-                        DriveEraser.fillPatternBuffer(buffer, chunkSize, standard, pass, random);
+                        DriveEraser.fillPatternBuffer(buffer, chunkSize, effectiveStd, pass, random);
 
                         ByteBuffer byteBuffer = ByteBuffer.wrap(buffer, 0, chunkSize);
-                        written += channel.write(byteBuffer);
+                        while (byteBuffer.hasRemaining()) {
+                            written += channel.write(byteBuffer);
+                        }
                     }
 
                     // 2. Scrub File Slack Space up to the allocated cluster boundary
                     if (slackSpaceBytes > 0) {
                         byte[] slackBuffer = new byte[(int) slackSpaceBytes];
                         Arrays.fill(slackBuffer, (byte) 0x00);
-                        channel.write(ByteBuffer.wrap(slackBuffer));
+                        ByteBuffer slackBuf = ByteBuffer.wrap(slackBuffer);
+                        while (slackBuf.hasRemaining()) {
+                            channel.write(slackBuf);
+                        }
                     }
 
                     channel.force(true); // Flush hardware buffers to disk
                 }
             }
 
-            // 3. Metadata & Timestamps Scrubbing (Reset Creation/Modification times to epoch 1970)
-            FileTime epoch = FileTime.fromMillis(0);
-            Files.setLastModifiedTime(file.toPath(), epoch);
+            // 3. Metadata & Timestamps Scrubbing (Reset Modification time to epoch 1970)
+            try {
+                FileTime epoch = FileTime.fromMillis(0);
+                Files.setLastModifiedTime(file.toPath(), epoch);
+            } catch (Exception ignored) {
+                // Continue with rename & deletion even if filesystem restricts timestamp updates
+            }
 
             // 4. Rename File to randomized junk before deleting (destroys directory table/MFT filename traces)
-            File junkFile = new File(file.getParent(), "scramble_" + System.currentTimeMillis() + "_" + random.nextInt(99999) + ".tmp");
+            File junkFile = new File(file.getParentFile(), "scramble_" + System.currentTimeMillis() + "_" + random.nextInt(99999) + ".tmp");
             boolean renamed = file.renameTo(junkFile);
 
             // 5. Unlink/Delete File

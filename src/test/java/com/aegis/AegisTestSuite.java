@@ -138,16 +138,22 @@ public class AegisTestSuite {
 
     private static void testAuditBlockchain() {
         System.out.println("\n--- 5. Cryptographic Audit Blockchain (AuditBlockchain) ---");
-        AuditBlockchain blockchain = AuditBlockchain.getInstance();
-        check("Blockchain instance loaded", blockchain != null);
-        check("Genesis block present", !blockchain.getBlocks().isEmpty());
+        try {
+            File tempLedger = File.createTempFile("aegis_test_ledger_", ".json");
+            tempLedger.deleteOnExit();
+            AuditBlockchain blockchain = AuditBlockchain.createIsolatedInstance(tempLedger);
+            check("Blockchain instance loaded", blockchain != null);
+            check("Genesis block present", !blockchain.getBlocks().isEmpty());
 
-        AuditBlockchain.Block newBlock = blockchain.recordAuditBlock(
-                "VERIFICATION_TEST", "\\\\.\\PhysicalDrive99",
-                "Self-Test Verification", "test_hash_val", "Automated self-test verification block"
-        );
-        check("Audit block created and indexed", newBlock != null && newBlock.getIndex() > 0);
-        check("Cryptographic chain linkage valid", blockchain.isChainValid());
+            AuditBlockchain.Block newBlock = blockchain.recordAuditBlock(
+                    "VERIFICATION_TEST", "\\\\.\\PhysicalDrive99",
+                    "Self-Test Verification", "test_hash_val", "Automated self-test verification block"
+            );
+            check("Audit block created and indexed", newBlock != null && newBlock.getIndex() > 0);
+            check("Cryptographic chain linkage valid", blockchain.isChainValid());
+        } catch (Exception e) {
+            check("AuditBlockchain test failed: " + e.getMessage(), false);
+        }
     }
 
     private static void testFileSignatureCatalog() {
