@@ -1,5 +1,5 @@
 .root {
-    -fx-font-family: -apple-system, 'SF Pro Display', 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
+    -fx-font-family: 'System';
     -fx-background-color: #f7f7f9;
 }
 
@@ -158,3 +158,121 @@
     -fx-alignment: CENTER !important;
     -fx-padding: 0 !important;
 }
+
+.workspace-scroll, .workspace-scroll > .viewport {
+    -fx-background-color: #f8fafc;
+    -fx-padding: 0;
+}
+.button:focused, .text-field:focused, .combo-box:focused {
+    -fx-effect: null;
+}
+
+/* Aegis workspace: shared semantic control styles. */
+.aegis-window {
+    -aegis-text: #182536;
+    -aegis-muted: #4b5e74;
+    -aegis-accent: #0a59bf;
+    -aegis-edge: #d5deea;
+    -fx-font-family: "Segoe UI";
+}
+.aegis-heading {-fx-text-fill: -aegis-text; -fx-font-size: 22px; -fx-font-weight: bold;}
+.aegis-supporting {-fx-text-fill: -aegis-muted; -fx-font-size: 12px; -fx-line-spacing: 2px;}
+.aegis-section {-fx-text-fill: #465a71; -fx-font-size: 10px; -fx-font-weight: bold; -fx-padding: 9 10 3 10;}
+.aegis-vector {-fx-fill: transparent; -fx-stroke: #35516e; -fx-stroke-width: 1.45px; -fx-stroke-line-cap: round; -fx-stroke-line-join: round;}
+.aegis-action {
+    -fx-background-color: #f4f7fb;
+    -fx-border-color: -aegis-edge;
+    -fx-background-radius: 8px; -fx-border-radius: 8px;
+    -fx-text-fill: -aegis-text;
+    -fx-font-size: 12px; -fx-font-weight: 600;
+    -fx-padding: 6 10; -fx-min-height: 31px;
+    -fx-cursor: hand;
+}
+.aegis-action:hover {-fx-background-color: #e6eef9; -fx-border-color: #a8bdd8;}
+.aegis-action.aegis-primary {-fx-background-color: -aegis-accent; -fx-border-color: transparent; -fx-text-fill: white;}
+.aegis-action.aegis-primary .aegis-vector {-fx-stroke: white;}
+.aegis-action.aegis-primary:hover {-fx-background-color: #084a9f;}
+.aegis-action.aegis-danger {-fx-background-color: #fff0ef; -fx-border-color: #f2c7c3; -fx-text-fill: #a31f2b;}
+.aegis-action.aegis-danger .aegis-vector {-fx-stroke: #a31f2b;}
+.aegis-action.aegis-danger:hover {-fx-background-color: #ffe2df;}
+.aegis-action:disabled {-fx-opacity: 0.56; -fx-cursor: default;}
+.aegis-action:focused, .aegis-nav:focused, .aegis-window .text-field:focused {
+    -fx-border-color: #1769c7; -fx-border-width: 1.5px;
+}
+.aegis-window .text-field, .aegis-window .combo-box {
+    -fx-background-radius: 8px; -fx-border-radius: 8px;
+    -fx-border-color: -aegis-edge; -fx-background-color: white;
+    -fx-text-fill: -aegis-text; -fx-min-height: 31px;
+}
+.aegis-rail, .aegis-rail > .viewport { -fx-background-color: #f2f6fc; -fx-padding: 0; }
+.aegis-page-scroll, .aegis-page-scroll > .viewport { -fx-background-color: #ffffff; -fx-padding: 0; }
+.aegis-window .table-view .placeholder .label { -fx-text-fill: -aegis-muted; }
+
+.aegis-stat {-fx-background-color: #f3f7fc; -fx-background-radius: 9; -fx-border-color: #d7e2ef; -fx-border-radius: 9; -fx-cursor: hand;}
+.aegis-stat:hover, .aegis-stat:focused {-fx-border-color: #2474cd;}
+.aegis-stat-title {-fx-text-fill: #20354d; -fx-font-weight: bold; -fx-font-size: 12px;}
+.aegis-stat-count {-fx-text-fill: #475c75; -fx-font-size: 11px;}
+
+/* Keep the startup chrome quiet: neutral sidebar, compact toolbar, no bloom. */
+.aegis-window .aegis-rail, .aegis-window .aegis-rail > .viewport { -fx-background-color: #f5f5f6; }
+.aegis-window .aegis-nav { -fx-effect: null; -fx-focus-color: transparent; -fx-faint-focus-color: transparent; }
+.aegis-window .aegis-nav .aegis-vector { -fx-stroke: #555e69; }
+.aegis-window .aegis-nav:focused { -fx-border-color: #777e88; -fx-border-width: 1; -fx-border-radius: 8; }
+.aegis-window .aegis-action.aegis-header-action,
+.aegis-window .aegis-action.aegis-scan-action {
+    -fx-font-size: 11px; -fx-padding: 3 8; -fx-min-height: 26px;
+    -fx-pref-height: 26px; -fx-max-height: 26px; -fx-background-radius: 6; -fx-border-radius: 6;
+}
+.aegis-header-icon {
+    -fx-background-color: transparent; -fx-padding: 3; -fx-min-width: 27px; -fx-min-height: 26px;
+    -fx-pref-width: 27px; -fx-pref-height: 26px; -fx-border-color: transparent; -fx-border-width: 1; -fx-border-radius: 6;
+    -fx-background-radius: 6; -fx-cursor: hand;
+}
+.aegis-header-icon .aegis-vector { -fx-stroke: #4e5662; -fx-stroke-width: 1.35px; }
+.aegis-header-icon:hover { -fx-background-color: #e9eaec; }
+.aegis-header-icon:focused, .aegis-footer-button:focused { -fx-border-color: #777e88; }
+.aegis-footer {
+    -fx-background-color: #f8f8f9; -fx-border-color: #e1e3e6; -fx-border-width: 1 0 0 0; -fx-min-height: 31px;
+}
+.aegis-footer-button {
+    -fx-background-color: transparent; -fx-border-color: transparent; -fx-border-width: 1; -fx-border-radius: 6;
+    -fx-background-radius: 6; -fx-cursor: hand; -fx-padding: 3 5; -fx-font-size: 11px; -fx-text-fill: #444c58;
+}
+.aegis-footer-button:hover {-fx-background-color: #e9eaec;}
+.aegis-footer-button .aegis-vector {-fx-stroke: #555e69;}
+
+/* Scan page: aligned controls, color-coded categories, measured throughput. */
+.aegis-stat-pictures { -fx-background-color: #c8deff; -fx-border-color: #9dbdeb; }
+.aegis-stat-videos { -fx-background-color: #ffdab8; -fx-border-color: #e9b387; }
+.aegis-stat-audio { -fx-background-color: #b8eadd; -fx-border-color: #88cbbd; }
+.aegis-stat-documents { -fx-background-color: #f7cadd; -fx-border-color: #e4a9c2; }
+.aegis-stat-archives { -fx-background-color: #ded0fb; -fx-border-color: #bdabe9; }
+.aegis-stat-other { -fx-background-color: #d7dfef; -fx-border-color: #b4c1d9; }
+.aegis-stat-pictures .aegis-vector { -fx-stroke: #2157b3; }
+.aegis-stat-videos .aegis-vector { -fx-stroke: #9b4917; }
+.aegis-stat-audio .aegis-vector { -fx-stroke: #146b60; }
+.aegis-stat-documents .aegis-vector { -fx-stroke: #9b3b62; }
+.aegis-stat-archives .aegis-vector { -fx-stroke: #6841a7; }
+.aegis-stat-other .aegis-vector { -fx-stroke: #536177; }
+.aegis-stat:hover, .aegis-stat:focused { -fx-border-color: #3c6fba; -fx-border-width: 1.5; }
+.aegis-scan-graph { -fx-background-color: #fcfdff; -fx-background-radius: 9; -fx-border-color: #dde5f0; -fx-border-radius: 9; -fx-padding: 11 13 5 13; }
+.aegis-scan-graph-title { -fx-font-size: 14px; -fx-font-weight: bold; -fx-text-fill: #253b58; }
+.aegis-scan-graph-value { -fx-font-size: 11.5px; -fx-font-weight: bold; -fx-text-fill: #2457c5; }
+.aegis-scan-graph-help { -fx-font-size: 11px; -fx-text-fill: #526580; }
+
+/* Scan typography: same face as Home, with clear roles at each size. */
+.aegis-scan-page, .aegis-scan-sidebar { -fx-font-family: "Segoe UI"; }
+.aegis-scan-title { -fx-font-size: 20px; -fx-font-weight: 600; -fx-text-fill: #182536; }
+.aegis-scan-summary { -fx-font-size: 14px; -fx-font-weight: 600; -fx-text-fill: #293b55; }
+.aegis-scan-badge { -fx-font-family: "Segoe UI"; -fx-font-size: 11px; -fx-font-weight: 600; }
+.aegis-scan-meta, .aegis-scan-discovery {
+    -fx-font-size: 12px; -fx-font-weight: normal; -fx-text-fill: #45566d;
+}
+.aegis-scan-sidebar .aegis-scan-nav-title { -fx-font-size: 13px; -fx-font-weight: 600; -fx-text-fill: #26313d; }
+.aegis-scan-sidebar .aegis-section { -fx-font-size: 11px; -fx-font-weight: 600; -fx-text-fill: #4d5d71; }
+.aegis-scan-sidebar .aegis-scan-result { -fx-font-size: 12px; -fx-font-weight: normal; -fx-text-fill: #374151; }
+.aegis-scan-page .aegis-stat-title { -fx-font-size: 13px; -fx-font-weight: 600; }
+.aegis-scan-page .aegis-stat-count { -fx-font-size: 12px; -fx-font-weight: normal; }
+.aegis-scan-page .aegis-scan-graph-title { -fx-font-size: 15px; -fx-font-weight: 600; }
+.aegis-scan-page .aegis-scan-graph-value { -fx-font-size: 12px; -fx-font-weight: 600; }
+.aegis-scan-page .aegis-scan-graph-help { -fx-font-size: 12px; -fx-font-weight: normal; }

@@ -13,14 +13,16 @@ public final class ResizeHelper {
 
     private static final int BORDER_THRESHOLD = 6;
 
-    private static double startX;
-    private static double startY;
-    private static double startWidth;
-    private static double startHeight;
-    private static double stageX;
-    private static double stageY;
-    private static boolean isResizing = false;
-    private static Cursor currentCursor = Cursor.DEFAULT;
+    private static final class ResizeState {
+        double startX;
+        double startY;
+        double startWidth;
+        double startHeight;
+        double stageX;
+        double stageY;
+        boolean isResizing = false;
+        Cursor currentCursor = Cursor.DEFAULT;
+    }
 
     private ResizeHelper() {
         // Utility class
@@ -34,10 +36,12 @@ public final class ResizeHelper {
      * @param isMaximizedSupplier supplier indicating whether the stage is currently maximized
      */
     public static void addResizeSupport(Stage stage, Scene scene, BooleanSupplier isMaximizedSupplier) {
+        final ResizeState state = new ResizeState();
+
         scene.setOnMouseMoved(e -> {
             if (isMaximizedSupplier.getAsBoolean() || stage.isMaximized()) {
-                if (currentCursor != Cursor.DEFAULT) {
-                    currentCursor = Cursor.DEFAULT;
+                if (state.currentCursor != Cursor.DEFAULT) {
+                    state.currentCursor = Cursor.DEFAULT;
                     scene.setCursor(null);
                 }
                 return;
@@ -66,51 +70,52 @@ public final class ResizeHelper {
                 newCursor = Cursor.S_RESIZE;
             }
 
-            if (newCursor != currentCursor) {
-                currentCursor = newCursor;
+            if (newCursor != state.currentCursor) {
+                state.currentCursor = newCursor;
                 scene.setCursor(newCursor == Cursor.DEFAULT ? null : newCursor);
             }
         });
 
         scene.setOnMousePressed(e -> {
-            if (currentCursor != Cursor.DEFAULT && !isMaximizedSupplier.getAsBoolean() && !stage.isMaximized()) {
-                isResizing = true;
-                startX = e.getScreenX();
-                startY = e.getScreenY();
-                startWidth = stage.getWidth();
-                startHeight = stage.getHeight();
-                stageX = stage.getX();
-                stageY = stage.getY();
+            if (state.currentCursor != Cursor.DEFAULT && !isMaximizedSupplier.getAsBoolean() && !stage.isMaximized()) {
+                state.isResizing = true;
+                state.startX = e.getScreenX();
+                state.startY = e.getScreenY();
+                state.startWidth = stage.getWidth();
+                state.startHeight = stage.getHeight();
+                state.stageX = stage.getX();
+                state.stageY = stage.getY();
                 e.consume();
             } else {
-                isResizing = false;
+                state.isResizing = false;
             }
         });
 
         scene.setOnMouseDragged(e -> {
-            if (!isResizing || isMaximizedSupplier.getAsBoolean() || stage.isMaximized()) {
+            if (!state.isResizing || isMaximizedSupplier.getAsBoolean() || stage.isMaximized()) {
                 return;
             }
-            double dx = e.getScreenX() - startX;
-            double dy = e.getScreenY() - startY;
+            double dx = e.getScreenX() - state.startX;
+            double dy = e.getScreenY() - state.startY;
+            Cursor c = state.currentCursor;
 
-            if (currentCursor == Cursor.E_RESIZE || currentCursor == Cursor.NE_RESIZE || currentCursor == Cursor.SE_RESIZE) {
-                stage.setWidth(Math.max(stage.getMinWidth(), startWidth + dx));
+            if (c == Cursor.E_RESIZE || c == Cursor.NE_RESIZE || c == Cursor.SE_RESIZE) {
+                stage.setWidth(Math.max(stage.getMinWidth(), state.startWidth + dx));
             }
-            if (currentCursor == Cursor.S_RESIZE || currentCursor == Cursor.SW_RESIZE || currentCursor == Cursor.SE_RESIZE) {
-                stage.setHeight(Math.max(stage.getMinHeight(), startHeight + dy));
+            if (c == Cursor.S_RESIZE || c == Cursor.SW_RESIZE || c == Cursor.SE_RESIZE) {
+                stage.setHeight(Math.max(stage.getMinHeight(), state.startHeight + dy));
             }
-            if (currentCursor == Cursor.W_RESIZE || currentCursor == Cursor.NW_RESIZE || currentCursor == Cursor.SW_RESIZE) {
-                double newWidth = startWidth - dx;
+            if (c == Cursor.W_RESIZE || c == Cursor.NW_RESIZE || c == Cursor.SW_RESIZE) {
+                double newWidth = state.startWidth - dx;
                 if (newWidth >= stage.getMinWidth()) {
-                    stage.setX(stageX + dx);
+                    stage.setX(state.stageX + dx);
                     stage.setWidth(newWidth);
                 }
             }
-            if (currentCursor == Cursor.N_RESIZE || currentCursor == Cursor.NW_RESIZE || currentCursor == Cursor.NE_RESIZE) {
-                double newHeight = startHeight - dy;
+            if (c == Cursor.N_RESIZE || c == Cursor.NW_RESIZE || c == Cursor.NE_RESIZE) {
+                double newHeight = state.startHeight - dy;
                 if (newHeight >= stage.getMinHeight()) {
-                    stage.setY(stageY + dy);
+                    stage.setY(state.stageY + dy);
                     stage.setHeight(newHeight);
                 }
             }
@@ -118,8 +123,8 @@ public final class ResizeHelper {
         });
 
         scene.setOnMouseReleased(e -> {
-            isResizing = false;
-            currentCursor = Cursor.DEFAULT;
+            state.isResizing = false;
+            state.currentCursor = Cursor.DEFAULT;
             scene.setCursor(null);
         });
     }

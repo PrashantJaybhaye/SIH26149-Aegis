@@ -27,7 +27,16 @@ class ModelTest {
         );
         assertFalse(volume.isPhysical());
         assertTrue(volume.isLogicalVolume());
+        assertTrue(volume.isLetteredVolume());
+        assertFalse(volume.isProtectedSystemDrive());
         assertEquals("\\\\.\\PhysicalDrive1", volume.getParentDevicePath());
+
+        StorageDevice sysVolume = new StorageDevice(
+                "\\\\.\\C:", "OS (C:)", "VOL-C",
+                250L * 1024 * 1024 * 1024, 512, "NTFS", false, "\\\\.\\PhysicalDrive0"
+        );
+        assertTrue(sysVolume.isLetteredVolume());
+        assertTrue(sysVolume.isProtectedSystemDrive());
     }
 
     @Test

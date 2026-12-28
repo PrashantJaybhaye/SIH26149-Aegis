@@ -62,6 +62,32 @@ public class StorageDevice {
     }
 
     /**
+     * Checks if this device represents a mounted Windows lettered volume (e.g. "\\.\D:" or "Data (D:)").
+     */
+    public boolean isLetteredVolume() {
+        if (isPhysical()) {
+            return false;
+        }
+        String safePath = devicePath != null ? devicePath : "";
+        String safeModel = model != null ? model : "";
+        return safePath.matches("^\\\\\\\\\\.\\\\[a-zA-Z]:\\\\?$")
+                || safeModel.matches(".*\\([A-Za-z]:\\).*");
+    }
+
+    /**
+     * Returns true if this device is protected from destructive sanitization (OS boot disk or C: volume).
+     */
+    public boolean isProtectedSystemDrive() {
+        if (isSystemDrive) {
+            return true;
+        }
+        String upperPath = devicePath != null ? devicePath.toUpperCase() : "";
+        String upperModel = model != null ? model.toUpperCase() : "";
+        return upperPath.equals("\\\\.\\C:") || upperPath.equals("C:") || upperPath.equals("C:\\")
+                || upperModel.contains("(C:)");
+    }
+
+    /**
      * Calculates total sector count based on device capacity and sector size.
      */
     public long getTotalSectors() {

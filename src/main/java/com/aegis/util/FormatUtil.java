@@ -58,6 +58,19 @@ public final class FormatUtil {
     }
 
     /**
+     * Formats integer counts in compact form for UI badges (e.g. 950, 1.2K, 3.4M).
+     */
+    public static String formatCompactCount(long count) {
+        if (count >= 1_000_000) {
+            return String.format(Locale.US, "%.1fM", count / 1_000_000.0);
+        }
+        if (count >= 1_000) {
+            return String.format(Locale.US, "%.1fK", count / 1_000.0);
+        }
+        return String.valueOf(Math.max(0, count));
+    }
+
+    /**
      * Shortens a hash string for display with ellipsis.
      *
      * @param hash full hash string

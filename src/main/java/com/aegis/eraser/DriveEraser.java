@@ -4,23 +4,22 @@ import com.aegis.model.SanitizationStandard;
 import com.aegis.model.StorageDevice;
 import com.aegis.util.EntropyCalculator;
 
-import java.io.BufferedReader;
-import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.SecureRandom;
 import java.util.Arrays;
+import java.util.Locale;
 
 /**
  * Low-level storage media sanitization engine.
  * <p>
- * Overwrites physical drives, raw disk images, and logical volumes adhering to NIST SP 800-88 Rev 1,
- * DoD 5220.22-M, and Gutmann multi-pass sanitization standards.
- * Enforces strict safety locks preventing accidental sanitization of active OS system drives.
+ * Overwrites existing regular disk-image files. Direct device access and
+ * volume-wide fallback are deliberately unavailable in this build.
  */
 public class DriveEraser {
 
@@ -36,7 +35,7 @@ public class DriveEraser {
     }
 
     /**
-     * Sanitizes a physical drive, logical volume, or disk image file.
+     * Overwrites an existing disk-image file, never a raw device.
      *
      * @param device storage device target
      * @param standard sanitization standard and pass profile
@@ -47,27 +46,26 @@ public class DriveEraser {
         if (device == null) {
             throw new IllegalArgumentException("Target storage device cannot be null.");
         }
-        if (device.isSystemDrive()) {
+        if (device.isProtectedSystemDrive()) {
             throw new IllegalArgumentException("CRITICAL PROTECTION ERROR: Cannot wipe OS System Drive (" + device.getDevicePath() + ")!");
         }
 
         long totalBytes = device.getTotalBytes();
-        int bufferSize = Math.max(device.getSectorSize() * 2048, DEFAULT_BUFFER_SIZE);
+        if (standard == null) {
+            throw new IllegalArgumentException("A wipe profile and a nonempty image are required.");
+        }
+        if (totalBytes <= 0 || Thread.currentThread().isInterrupted()) return false;
+        Path imagePath = requireDiskImage(device.getDevicePath());
+        int bufferSize = DEFAULT_BUFFER_SIZE;
         byte[] buffer = new byte[bufferSize];
         SecureRandom random = new SecureRandom();
         int totalPasses = standard.getTotalPasses();
 
-        String rawPath = device.getDevicePath();
-        String letter = null;
-
-        if (rawPath != null && rawPath.matches("^[a-zA-Z]:\\\\?$")) {
-            letter = rawPath.substring(0, 1);
-            rawPath = resolveVolumeToPhysicalOrHandle(letter);
-        }
-
-        try (RandomAccessFile disk = new RandomAccessFile(rawPath != null ? rawPath : device.getDevicePath(), "rw");
-             FileChannel channel = disk.getChannel()) {
-
+        try (FileChannel channel = FileChannel.open(imagePath,
+                StandardOpenOption.READ, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+            if (channel.size() != totalBytes) {
+                throw new IOException("Image size differs from the selected target size.");
+            }
             for (int pass = 1; pass <= totalPasses; pass++) {
                 String patternName = getPatternDescription(standard, pass);
                 channel.position(0);
@@ -76,10 +74,12 @@ public class DriveEraser {
                 while (bytesWritten < totalBytes) {
                     int chunkSize = (int) Math.min(bufferSize, totalBytes - bytesWritten);
 
+                    if (Thread.currentThread().isInterrupted()) return false;
                     fillPatternBuffer(buffer, chunkSize, standard, pass, random);
 
                     ByteBuffer byteBuffer = ByteBuffer.wrap(buffer, 0, chunkSize);
                     int written = channel.write(byteBuffer);
+                    if (written <= 0) throw new IOException("Image write made no progress.");
                     bytesWritten += written;
 
                     double entropy = EntropyCalculator.calculateShannonEntropy(buffer, chunkSize);
@@ -96,129 +96,22 @@ public class DriveEraser {
             return verifySanitization(channel, totalBytes, bufferSize);
 
         } catch (Exception e) {
-            // Fallback: If direct physical IOCTL access is denied, execute full volume file & slack sanitization
-            if (letter != null) {
-                System.out.println("[NOTICE] Raw Physical IOCTL restricted. Executing Full Volume Sector Sanitization on " + letter + ":\\ ...");
-                return sanitizeVolumeFileLevel(letter + ":\\", totalBytes, standard, listener);
-            }
-            System.err.println("Drive Sanitization Failed: " + e.getMessage());
+            System.err.println("Image overwrite failed: " + e.getMessage());
             return false;
         }
     }
 
-    private static String resolveVolumeToPhysicalOrHandle(String letter) {
-        try {
-            // Dismount active filesystem handles
-            new ProcessBuilder("powershell", "-NoProfile", "-Command",
-                    "Dismount-Volume -DriveLetter " + letter + " -Force -ErrorAction SilentlyContinue")
-                    .start().waitFor();
-
-            ProcessBuilder pb = new ProcessBuilder(
-                    "powershell", "-NoProfile", "-Command",
-                    "(Get-Partition -DriveLetter " + letter + " -ErrorAction SilentlyContinue | Get-Disk).Number"
-            );
-            Process proc = pb.start();
-            try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
-                String diskNum = br.readLine();
-                proc.waitFor();
-                if (diskNum != null && !diskNum.trim().isEmpty()) {
-                    return "\\\\.\\PhysicalDrive" + diskNum.trim();
-                }
-            }
-        } catch (Exception ignored) {
+    public static Path requireDiskImage(String value) {
+        if (value == null || value.isBlank() || value.startsWith("\\") || value.startsWith("//")) {
+            throw new IllegalArgumentException("Select a local .img or .raw disk-image file.");
         }
-        return "\\\\.\\" + letter + ":";
-    }
-
-    private static boolean sanitizeVolumeFileLevel(String rootPath, long totalBytes,
-                                                  SanitizationStandard standard,
-                                                  WipeProgressListener listener) {
-        File rootDir = new File(rootPath);
-        if (!rootDir.exists()) {
-            System.err.println("Volume path not found: " + rootPath);
-            return false;
+        Path path = Path.of(value);
+        String name = path.getFileName() == null ? "" : path.getFileName().toString().toLowerCase(Locale.ROOT);
+        if (!(name.endsWith(".img") || name.endsWith(".raw"))
+                || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IllegalArgumentException("Select an existing .img or .raw image, not a drive, volume, or link.");
         }
-
-        int totalPasses = standard.getTotalPasses();
-        SecureRandom random = new SecureRandom();
-        byte[] buffer = new byte[DEFAULT_BUFFER_SIZE];
-
-        long totalFiles = countFilesRecursively(rootDir);
-        long[] fileCounters = new long[]{0, totalFiles};
-
-        for (int pass = 1; pass <= totalPasses; pass++) {
-            String patternName = getPatternDescription(standard, pass);
-
-            // Phase 1: Wipe all accessible existing files & metadata
-            wipeAllFilesRecursively(rootDir, standard, fileCounters);
-
-            // Phase 2: Create temporary wipe file to absorb 100% of remaining unallocated drive space
-            File wipeChunk = new File(rootDir, ".sanitization_sector_wipe.tmp");
-            long bytesWritten = 0;
-
-            try (FileOutputStream fos = new FileOutputStream(wipeChunk);
-                 FileChannel channel = fos.getChannel()) {
-
-                while (true) {
-                    long freeSpace = rootDir.getUsableSpace();
-                    int chunkSize = (int) Math.min(DEFAULT_BUFFER_SIZE, Math.max(1, freeSpace));
-                    if (freeSpace <= 0) break;
-
-                    fillPatternBuffer(buffer, chunkSize, standard, pass, random);
-                    ByteBuffer byteBuffer = ByteBuffer.wrap(buffer, 0, chunkSize);
-                    try {
-                        int written = channel.write(byteBuffer);
-                        if (written <= 0) break;
-                        bytesWritten += written;
-                    } catch (IOException e) {
-                        break; // Target volume capacity filled
-                    }
-
-                    double entropy = EntropyCalculator.calculateShannonEntropy(buffer, chunkSize);
-                    if (listener != null) {
-                        listener.onProgress(pass, totalPasses, bytesWritten, Math.max(totalBytes, bytesWritten),
-                                entropy, "Phase 2/2: Sector Fill (" + patternName + ")");
-                    }
-                }
-                channel.force(true);
-
-            } catch (Exception ignored) {
-            }
-
-            if (wipeChunk.exists()) {
-                FileEraser.wipeFile(wipeChunk, standard, true);
-            }
-        }
-
-        return true;
-    }
-
-    private static long countFilesRecursively(File dir) {
-        File[] files = dir.listFiles();
-        if (files == null) return 0;
-        long count = 0;
-        for (File f : files) {
-            if (f.isDirectory()) {
-                count += countFilesRecursively(f);
-            } else if (!f.getName().startsWith(".sanitization_sector_wipe")) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    private static void wipeAllFilesRecursively(File dir, SanitizationStandard standard, long[] fileCounters) {
-        File[] files = dir.listFiles();
-        if (files == null) return;
-        for (File f : files) {
-            if (f.isDirectory()) {
-                wipeAllFilesRecursively(f, standard, fileCounters);
-                f.delete();
-            } else if (!f.getName().startsWith(".sanitization_sector_wipe")) {
-                FileEraser.wipeFile(f, standard, true);
-                fileCounters[0]++;
-            }
-        }
+        return path;
     }
 
     /**
@@ -293,7 +186,9 @@ public class DriveEraser {
             while (bytesChecked < totalBytes) {
                 int chunkSize = (int) Math.min(bufferSize, totalBytes - bytesChecked);
                 ByteBuffer buf = ByteBuffer.wrap(checkBuffer, 0, chunkSize);
-                channel.read(buf);
+                while (buf.hasRemaining()) {
+                    if (channel.read(buf) <= 0) throw new IOException("Image readback was incomplete.");
+                }
                 bytesChecked += chunkSize;
 
                 double entropy = EntropyCalculator.calculateShannonEntropy(checkBuffer, chunkSize);
@@ -302,7 +197,7 @@ public class DriveEraser {
                 }
             }
 
-            System.out.printf("[VERIFICATION SUCCESS] Drive sanitization complete. Max Residual Entropy: %.4f bits/byte.%n", maxEntropySeen);
+            System.out.printf("[READBACK COMPLETE] Maximum image entropy: %.4f bits/byte.%n", maxEntropySeen);
             return true;
         } catch (Exception e) {
             System.err.println("Verification Failed: " + e.getMessage());

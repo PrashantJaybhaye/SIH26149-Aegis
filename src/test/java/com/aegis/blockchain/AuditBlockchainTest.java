@@ -2,7 +2,10 @@ package com.aegis.blockchain;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.io.File;
+import java.nio.file.Path;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -10,19 +13,20 @@ import static org.junit.jupiter.api.Assertions.*;
 class AuditBlockchainTest {
 
     @Test
-    @DisplayName("Blockchain ledger should initialize genesis block and append chained audit records")
-    void testBlockchainAppendAndIntegrity() {
-        AuditBlockchain ledger = AuditBlockchain.getInstance();
+    @DisplayName("Isolated blockchain ledger should initialize genesis block and append chained audit records")
+    void testBlockchainAppendAndIntegrity(@TempDir Path tempDir) {
+        File ledgerFile = tempDir.resolve("test_ledger.json").toFile();
+        AuditBlockchain ledger = AuditBlockchain.createIsolatedInstance(ledgerFile);
         assertNotNull(ledger);
 
         List<AuditBlockchain.Block> initialBlocks = ledger.getBlocks();
-        assertFalse(initialBlocks.isEmpty(), "Chain must contain at least the genesis block");
+        assertEquals(1, initialBlocks.size(), "Fresh chain must contain only the genesis block");
 
         AuditBlockchain.Block genesis = initialBlocks.get(0);
         assertEquals(0, genesis.getIndex());
         assertNotNull(genesis.getHash());
+        assertTrue(ledger.isChainValid());
 
-        // Append an audit record
         AuditBlockchain.Block newBlock = ledger.recordAuditBlock(
                 "DATA_SANITIZATION",
                 "\\\\.\\PhysicalDrive1",
@@ -32,12 +36,32 @@ class AuditBlockchainTest {
         );
 
         assertNotNull(newBlock);
-        assertTrue(newBlock.getIndex() > 0);
-        assertNotNull(newBlock.getHash());
-        assertNotNull(newBlock.getPreviousHash());
-
-        // Verify cryptographic chain validity
+        assertEquals(1, newBlock.getIndex());
+        assertEquals(genesis.getHash(), newBlock.getPreviousHash());
         assertTrue(ledger.isChainValid(), "Cryptographic audit chain must be fully intact and valid");
+        assertTrue(ledgerFile.exists(), "Ledger JSON should persist to disk");
+    }
+
+    @Test
+    @DisplayName("Tampering with a block or genesis block should invalidate the chain")
+    void testTamperDetection(@TempDir Path tempDir) {
+        File ledgerFile = tempDir.resolve("tamper_ledger.json").toFile();
+        AuditBlockchain ledger = AuditBlockchain.createIsolatedInstance(ledgerFile);
+        AuditBlockchain.Block b1 = ledger.recordAuditBlock(
+                "EVIDENCE_CARVING", "\\\\.\\PhysicalDrive2", "Raw Carving", "abc123", "Recovered 2 files"
+        );
+        assertTrue(ledger.isChainValid());
+
+        // Tamper with payload of block 1 without recalculating hash
+        b1.setDetails("TAMPERED DETAILS");
+        assertFalse(ledger.isChainValid(), "Tampered block details must fail validation");
+
+        // Restore block 1 and tamper with genesis block
+        b1.setDetails("Recovered 2 files");
+        assertTrue(ledger.isChainValid());
+
+        ledger.getBlocks().get(0).setDetails("TAMPERED GENESIS");
+        assertFalse(ledger.isChainValid(), "Tampered genesis block must fail validation");
     }
 
     @Test
@@ -51,4 +75,3 @@ class AuditBlockchainTest {
         assertEquals(block.getHash(), block.calculateHash());
     }
 }
-

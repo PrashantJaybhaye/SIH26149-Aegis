@@ -49,17 +49,15 @@ public final class AegisDialogs {
     }
 
     /**
-     * Displays the complete AEGIS architectural and compliance documentation modal.
+     * Displays the AEGIS help and safety documentation modal.
      */
     public static void showHelpDocumentationDialog() {
         Alert alert = new Alert(Alert.AlertType.INFORMATION);
         alert.setTitle("AEGIS Documentation");
         alert.setHeaderText("AEGIS - Active Erasure and Guarded Information Suite");
-        alert.setContentText("AEGIS implements direct low-level block I/O with NIST SP 800-88 Rev. 1 compliance, cryptographic sanitization, and deep signature recovery.\n\n" +
-                "• Step 1: Select Storage Device or Attach Raw Disk Image\n" +
-                "• Step 2: High-speed Raw Stream Carving & Shannon Entropy Waveform\n" +
-                "• Step 3: Deep Evidence Manifest Inspection & Preview\n" +
-                "• Step 4: Cryptographic SHA-256 Audit & Blockchain Attestation");
+        alert.setContentText("Inspect detected devices or attach a disposable disk-image copy.\n\n" +
+                "Recovery writes found files during the scan. For a live device, use a different physical drive; Aegis blocks same or unknown disks.\n\n" +
+                "Erase only disposable files or images. Live-drive erasure is disabled. Reports and the hash-linked audit are local records, not certification.");
         alert.showAndWait();
     }
 
@@ -144,8 +142,10 @@ public final class AegisDialogs {
         card.getChildren().addAll(targetRow, new Separator(), grid);
 
         // Forensic Safety Explanation
-        Label notice = new Label("AEGIS will scan raw unallocated sectors in-memory using Win32 direct block streaming. " +
-                "Zero bytes will be written or modified on the source media.");
+        boolean imageSource = com.aegis.carver.RecoveryDestinationGuard.isFileImage(dev);
+        Label notice = new Label(imageSource
+                ? "Aegis reads the disk image without changing it. If this is a copy of a disk you still need to recover, keep the image and Aegis output off that original disk."
+                : "Aegis reads the selected drive and writes found files to its working folder during the scan. The working folder must be on a different physical drive.");
         notice.setStyle("-fx-font-size: 11px; -fx-text-fill: #64748b; -fx-wrap-text: true; -fx-line-spacing: 2px;");
 
         // Action Buttons
@@ -170,7 +170,11 @@ public final class AegisDialogs {
         buttonBar.getChildren().addAll(btnCancel, btnConfirm);
         root.getChildren().addAll(header, card, notice, buttonBar);
 
+        root.getStyleClass().add("aegis-window");
+        AegisDesign.decorate(root);
         Scene scene = new Scene(root);
+        var styles = AegisDialogs.class.getResource("/style.css");
+        if (styles != null) scene.getStylesheets().add(styles.toExternalForm());
         dialog.setScene(scene);
         dialog.setResizable(false);
         dialog.centerOnScreen();
@@ -180,33 +184,20 @@ public final class AegisDialogs {
     /**
      * Prompts the user to select a sanitization standard and confirm permanent erasure.
      */
-    public static void promptSanitizationStandard(StorageDevice dev, Consumer<SanitizationStandard> onConfirm) {
-        if (dev.isSystemDrive()) {
-            showInfoAlert("SAFETY LOCK", "Operating System drive cannot be sanitized! Hardware lock is engaged.");
-            return;
-        }
-
-        ChoiceDialog<SanitizationStandard> dialog = new ChoiceDialog<>(SanitizationStandard.NIST_800_88_CLEAR, SanitizationStandard.values());
-        dialog.setTitle("Select Sanitization Standard");
-        dialog.setHeaderText("Choose Sanitization Method");
-        dialog.setContentText("Target: " + dev.getModel() + " (" + dev.getFormattedSize() + ")\nStandard:");
-
-        Optional<SanitizationStandard> opt = dialog.showAndWait();
-        if (opt.isEmpty()) return;
-
-        SanitizationStandard standard = opt.get();
-
+    public static void confirmImageErase(StorageDevice dev, SanitizationStandard standard,
+                                         Consumer<SanitizationStandard> onConfirm) {
+        if (standard == null) return;
         Alert alert = new Alert(Alert.AlertType.CONFIRMATION);
-        alert.setTitle("PERMANENT MEDIA ERASURE");
-        alert.setHeaderText("Irreversible Wipe Warning");
-        alert.setContentText("Target: " + dev.getDevicePath() + " (" + dev.getModel() + ")\n"
-                + "Standard: " + standard.getDisplayName() + " (" + standard.getTotalPasses() + " Passes)\n\n"
-                + "All sectors will be PERMANENTLY DESTROYED beyond laboratory recovery. Are you sure?");
-
-        Optional<ButtonType> res = alert.showAndWait();
-        if (res.isPresent() && res.get() == ButtonType.OK && onConfirm != null) {
-            onConfirm.accept(standard);
-        }
+        alert.setTitle("Erase disk-image file");
+        alert.setHeaderText("Overwrite the contents of this file?");
+        alert.setContentText("Target: " + dev.getDevicePath() + "\n"
+                + "Profile: " + standard.getDisplayName() + "\n\n"
+                + "Only proceed if this is a disposable test image.");
+        alert.getDialogPane().setMinHeight(javafx.scene.layout.Region.USE_PREF_SIZE);
+        ButtonType erase = new ButtonType("Erase image", ButtonBar.ButtonData.OTHER);
+        alert.getButtonTypes().setAll(ButtonType.CANCEL, erase);
+        Optional<ButtonType> result = alert.showAndWait();
+        if (result.orElse(ButtonType.CANCEL) == erase) onConfirm.accept(standard);
     }
 
     private static Label createPropLabel(String text) {

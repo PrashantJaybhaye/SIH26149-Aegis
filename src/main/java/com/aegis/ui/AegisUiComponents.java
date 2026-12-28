@@ -283,16 +283,6 @@ public class AegisUiComponents {
         return c;
     }
 
-    public static Node createVectorLightningIcon(double size) {
-        Canvas c = new Canvas(size, size);
-        GraphicsContext gc = c.getGraphicsContext2D();
-        gc.setFill(Color.web("#0071e3"));
-        double[] x = {size * 0.55, size * 0.2, size * 0.5, size * 0.4, size * 0.8, size * 0.45};
-        double[] y = {1, size * 0.55, size * 0.55, size - 1, size * 0.4, size * 0.4};
-        gc.fillPolygon(x, y, 6);
-        return c;
-    }
-
     public static Node createVectorHardDriveIcon(double size) {
         Canvas c = new Canvas(size, size);
         GraphicsContext gc = c.getGraphicsContext2D();
@@ -658,38 +648,42 @@ public class AegisUiComponents {
     }
 
     public static VBox createCategoryCard(String title, String countText, String iconSymbol, String startHex, String endHex) {
-        VBox card = new VBox(6);
-        card.setPrefHeight(84);
-        card.setMinHeight(76);
-        card.setMaxHeight(92);
-        card.setPadding(new Insets(10, 14, 10, 14));
+        VBox card = new VBox(4);
+        card.setMinWidth(72);
+        card.setMaxWidth(Double.MAX_VALUE);
+        card.setPrefHeight(80);
+        card.setMinHeight(72);
+        card.setMaxHeight(86);
+        card.setPadding(new Insets(8, 10, 8, 10));
         card.setAlignment(Pos.CENTER_LEFT);
-
-        String baseStyle = String.format(
-                "-fx-background-color: linear-gradient(to bottom right, %s, %s); " +
-                "-fx-background-radius: 10px; " +
-                "-fx-effect: dropshadow(three-pass-box, rgba(0,0,0,0.10), 6, 0, 0, 2); " +
-                "-fx-cursor: hand;",
-                startHex, endHex);
-
-        card.setStyle(baseStyle);
-
-        Label lblIcon = new Label(iconSymbol);
-        lblIcon.setStyle("-fx-font-size: 20px; -fx-text-fill: white;");
-
-        VBox textBox = new VBox(2);
+        card.getStyleClass().addAll("aegis-stat", "aegis-stat-" + title.toLowerCase(java.util.Locale.ROOT));
+        card.setFocusTraversable(true);
+        card.setAccessibleRole(javafx.scene.AccessibleRole.BUTTON);
+        card.setAccessibleText(title + ", " + countText);
+        card.setOnKeyPressed(event -> {
+            if ((event.getCode() == javafx.scene.input.KeyCode.SPACE ||
+                 event.getCode() == javafx.scene.input.KeyCode.ENTER) && card.getOnMouseClicked() != null) {
+                card.getOnMouseClicked().handle(null);
+                event.consume();
+            }
+        });
+        AegisDesign.Mark mark = switch(title) {
+            case "Pictures" -> AegisDesign.Mark.IMAGE;
+            case "Videos" -> AegisDesign.Mark.FILM;
+            case "Audio" -> AegisDesign.Mark.AUDIO;
+            case "Documents" -> AegisDesign.Mark.DOC;
+            case "Archives" -> AegisDesign.Mark.ARCHIVE;
+            default -> AegisDesign.Mark.MENU;
+        };
+        VBox textBox = new VBox(1);
+        textBox.setMinWidth(0);
         Label lblTitle = new Label(title);
-        lblTitle.setStyle("-fx-font-size: 13px; -fx-font-weight: 800; -fx-text-fill: white;");
-
+        lblTitle.getStyleClass().add("aegis-stat-title");
         Label lblCount = new Label(countText);
-        lblCount.setStyle("-fx-font-size: 11px; -fx-text-fill: rgba(255, 255, 255, 0.9);");
-
+        lblCount.getStyleClass().add("aegis-stat-count");
+        lblCount.textProperty().addListener((o, before, after) -> card.setAccessibleText(title + ", " + after));
         textBox.getChildren().addAll(lblTitle, lblCount);
-        card.getChildren().addAll(lblIcon, textBox);
-
-        card.setOnMouseEntered(e -> card.setStyle(baseStyle + " -fx-effect: dropshadow(three-pass-box, rgba(0,0,0,0.20), 10, 0, 0, 4); -fx-translate-y: -2px;"));
-        card.setOnMouseExited(e -> card.setStyle(baseStyle + " -fx-translate-y: 0px;"));
-
+        card.getChildren().addAll(AegisDesign.vector(mark), textBox);
         return card;
     }
 
@@ -730,260 +724,199 @@ public class AegisUiComponents {
         return badge;
     }
 
-    /**
-     * High-performance, real-time hardware oscilloscope canvas for sector entropy and read throughput.
-     */
+    /** Measured throughput plotted against scan progress, with a fallback for unknown size. */
     public static class ForensicWaveformPane extends VBox {
-        private final Canvas canvas;
-        private final Label lblThroughputBadge;
-        private final Label lblStatusDetail;
-        private final double[] entropySamples = new double[100];
-        private final double[] speedSamples = new double[100];
-        private int sampleCount = 0;
-        private double lastEntropy = 0.0;
-        private double lastSpeed = 0.0;
-        private long lastLba = 0;
-        private String lastPhase = "Initializing Sector Stream";
-        private long tickCounter = 0;
-        private final javafx.animation.AnimationTimer animTimer;
+        private static final int RECENT = 32;
+        private static final int BINS = 240;
+        private record SpeedPoint(double progress, double speed) {}
+        private final java.util.NavigableMap<Integer, SpeedPoint> progressSamples = new java.util.TreeMap<>();
+        private final java.util.ArrayDeque<Double> recentSamples = new java.util.ArrayDeque<>();
+        private final Canvas canvas = new Canvas(0, 120);
+        private final Label title = new Label("Scan speed");
+        private final Label help = new Label("The blue area traces measured speed. The pale background shows scan progress.");
+        private boolean writing;
+        private double progress = Double.NaN;
+        private double latestSpeed;
 
         public ForensicWaveformPane() {
-            super(8);
-            setPadding(new Insets(10, 14, 10, 14));
-            setStyle("-fx-background-color: #ffffff; -fx-border-color: #e2e8f0; -fx-border-radius: 8; -fx-background-radius: 8;");
+            super(6);
+            setMinWidth(0);
+            setMaxWidth(Double.MAX_VALUE);
+            setMaxHeight(Double.MAX_VALUE);
+            getStyleClass().add("aegis-scan-graph");
+            title.getStyleClass().add("aegis-scan-graph-title");
+            help.setWrapText(true);
+            help.getStyleClass().add("aegis-scan-graph-help");
+            canvas.setManaged(false);
+            Pane host = new Pane(canvas);
+            host.setMinWidth(0);
+            host.setMinHeight(108);
+            host.setPrefHeight(156);
+            host.setMaxHeight(Double.MAX_VALUE);
+            VBox.setVgrow(host, Priority.ALWAYS);
+            canvas.widthProperty().bind(host.widthProperty());
+            canvas.heightProperty().bind(host.heightProperty());
+            canvas.widthProperty().addListener((obs, before, after) -> render());
+            canvas.heightProperty().addListener((obs, before, after) -> render());
+            getChildren().addAll(title, help, host);
+            setAccessibleText("Measured speed chart: waiting for data");
+        }
 
-            HBox header = new HBox(12);
-            header.setAlignment(Pos.CENTER_LEFT);
+        public void setWriteMode(boolean writing) {
+            this.writing = writing;
+            title.setText(writing ? "Write speed" : "Scan speed");
+        }
 
-            Label title = new Label("REAL-TIME HARDWARE SECTOR STREAM & CARVING RADAR");
-            title.setStyle("-fx-font-size: 12px; -fx-font-weight: 800; -fx-text-fill: #1e293b;");
+        public void pushSample(double speed) {
+            pushSample(speed, Double.NaN);
+        }
 
-            HBox legend = new HBox(12);
-            legend.setAlignment(Pos.CENTER_LEFT);
-            legend.getChildren().addAll(
-                    createLegendItem("\u25CF Entropy (0\u20138 bits/byte)", "#00e5ff"),
-                    createLegendItem("\u25CF Read Speed (MB/s)", "#10b981"),
-                    createLegendItem("\u25CF Hardware DMA Carrier", "#f59e0b")
-            );
-
-            Region spacer = new Region();
-            HBox.setHgrow(spacer, Priority.ALWAYS);
-
-            lblStatusDetail = new Label("Hardware Stream Active");
-            lblStatusDetail.setStyle("-fx-font-size: 11px; -fx-text-fill: #64748b; -fx-font-weight: bold;");
-
-            lblThroughputBadge = new Label("\u25CF DMA BUS: 0.0 MB/s");
-            lblThroughputBadge.setStyle("-fx-background-color: #f0fdf4; -fx-text-fill: #15803d; -fx-font-size: 11px; -fx-font-weight: 800; -fx-padding: 3 8; -fx-background-radius: 12; -fx-border-color: #bbf7d0; -fx-border-radius: 12;");
-
-            header.getChildren().addAll(title, legend, spacer, lblStatusDetail, lblThroughputBadge);
-
-            canvas = new Canvas(850, 120);
-            widthProperty().addListener((obs, oldV, newV) -> {
-                if (newV != null && newV.doubleValue() > 100) {
-                    canvas.setWidth(newV.doubleValue() - 32);
-                    render();
-                }
-            });
-            heightProperty().addListener((obs, oldV, newV) -> {
-                if (newV != null && newV.doubleValue() > 60) {
-                    canvas.setHeight(Math.max(90, Math.min(180, newV.doubleValue() - 42)));
-                    render();
-                }
-            });
-
-            getChildren().addAll(header, canvas);
-            VBox.setVgrow(canvas, Priority.ALWAYS);
-
-            animTimer = new javafx.animation.AnimationTimer() {
-                private long lastFrame = 0;
-                @Override
-                public void handle(long now) {
-                    if (now - lastFrame >= 16_000_000L) {
-                        tickCounter++;
-                        render();
-                        lastFrame = now;
-                    }
-                }
-            };
-            animTimer.start();
+        public void pushSample(double speed, double fraction) {
+            if (!Double.isFinite(speed) || speed < 0) return;
+            boolean known = Double.isFinite(fraction) && fraction >= 0;
+            if (known) {
+                double clamped = Math.min(1.0, fraction);
+                progress = Double.isFinite(progress) ? Math.max(progress, clamped) : clamped;
+            } else {
+                progress = Double.NaN;
+            }
+            if (known) {
+                help.setText(writing
+                        ? "The blue area traces measured write speed. The pale background shows overwrite progress."
+                        : "The blue area traces measured speed. The pale background shows scan progress.");
+            } else {
+                help.setText("Size is unknown. Showing recent measured speeds, with the newest on the right.");
+            }
+            if (!recentSamples.isEmpty() || speed > 0) {
+                latestSpeed = speed;
+                if (recentSamples.size() == RECENT) recentSamples.removeFirst();
+                recentSamples.addLast(speed);
+                if (known) progressSamples.put((int)(progress * BINS), new SpeedPoint(progress, speed));
+            }
+            setAccessibleText(recentSamples.isEmpty() ? "Measured speed chart: waiting for data" : speedText());
             render();
         }
 
-        private static Node createLegendItem(String text, String colorHex) {
-            Label lbl = new Label(text);
-            lbl.setStyle(String.format("-fx-font-size: 11px; -fx-font-weight: bold; -fx-text-fill: %s;", colorHex));
-            return lbl;
-        }
-
-        public void pushSample(double entropy, double speedMBs, long lba, String phase) {
-            System.arraycopy(entropySamples, 1, entropySamples, 0, entropySamples.length - 1);
-            System.arraycopy(speedSamples, 1, speedSamples, 0, speedSamples.length - 1);
-
-            entropySamples[entropySamples.length - 1] = Math.max(0.0, Math.min(8.0, entropy));
-            speedSamples[speedSamples.length - 1] = Math.max(0.0, speedMBs);
-
-            if (sampleCount < entropySamples.length) sampleCount++;
-            lastEntropy = entropy;
-            lastSpeed = speedMBs;
-            lastLba = lba;
-            if (phase != null) lastPhase = phase;
-
-            lblThroughputBadge.setText(String.format("\u25CF DMA BUS ACTIVE: %.1f MB/s", speedMBs));
-            if (entropy <= 0.0001) {
-                lblStatusDetail.setText("Streaming Unallocated Flash Blocks (Zero-Fill)");
-                lblStatusDetail.setStyle("-fx-font-size: 11px; -fx-text-fill: #0284c7; -fx-font-weight: bold;");
-            } else {
-                lblStatusDetail.setText("Active Forensic Signature Payload Detected");
-                lblStatusDetail.setStyle("-fx-font-size: 11px; -fx-text-fill: #16a34a; -fx-font-weight: bold;");
-            }
+        private String speedText() {
+            return String.format(java.util.Locale.ROOT, "Speed: %.1f MiB/s", latestSpeed);
         }
 
         public void reset() {
-            java.util.Arrays.fill(entropySamples, 0.0);
-            java.util.Arrays.fill(speedSamples, 0.0);
-            sampleCount = 0;
-            lastEntropy = 0.0;
-            lastSpeed = 0.0;
-            lastLba = 0;
-            tickCounter = 0;
+            progressSamples.clear();
+            recentSamples.clear();
+            progress = Double.NaN;
+            latestSpeed = 0;
+            help.setText("Waiting for the first measured speed sample.");
+            setAccessibleText("Measured speed chart: waiting for data");
             render();
         }
 
-        public void stopAnimation() {
-            if (animTimer != null) animTimer.stop();
-        }
-
-        public void startAnimation() {
-            if (animTimer != null) animTimer.start();
-        }
+        public void startAnimation() { render(); }
+        public void stopAnimation() { render(); }
 
         private void render() {
-            double w = canvas.getWidth();
-            double h = canvas.getHeight();
-            if (w < 50 || h < 50) return;
+            double w = canvas.getWidth(), h = canvas.getHeight();
+            if (w < 155 || h < 60) return;
+            double left = 47, right = w - 8, top = 8, bottom = h - 24;
+            double plotWidth = right - left, plotHeight = bottom - top;
+            boolean known = Double.isFinite(progress);
+            java.util.List<SpeedPoint> points = new java.util.ArrayList<>();
+            if (known) {
+                points.addAll(progressSamples.values());
+            } else {
+                int i = RECENT - recentSamples.size();
+                for (double value : recentSamples) points.add(new SpeedPoint((double)i++ / (RECENT - 1), value));
+            }
+            double peak = points.stream().mapToDouble(SpeedPoint::speed).max().orElse(0.0);
+            double step = Math.pow(10, Math.floor(Math.log10(Math.max(peak, 1.0))));
+            double ceiling = Math.max(10.0, Math.ceil(peak / step) * step);
 
             GraphicsContext gc = canvas.getGraphicsContext2D();
             gc.clearRect(0, 0, w, h);
-
-            gc.setFill(Color.web("#0b1329"));
-            gc.fillRoundRect(0, 0, w, h, 6, 6);
-            gc.setStroke(Color.web("#1e293b"));
-            gc.setLineWidth(1.0);
-            gc.strokeRoundRect(0, 0, w, h, 6, 6);
-
-            double leftMargin = 68;
-            double rightMargin = 20;
-            double topMargin = 20;
-            double bottomMargin = 26;
-            double plotW = w - leftMargin - rightMargin;
-            double plotH = h - topMargin - bottomMargin;
-
-            gc.setLineWidth(0.8);
-            String[] yLabels = {
-                    "8.0 Encrypted",
-                    "6.0 Media",
-                    "4.0 Doc/Data",
-                    "2.0 Tables",
-                    "0.0 Zero-Fill"
-            };
-
-            for (int i = 0; i <= 4; i++) {
-                double y = topMargin + plotH * (i / 4.0);
-                gc.setStroke(Color.web("#1e293b"));
-                gc.strokeLine(leftMargin, y, leftMargin + plotW, y);
-
-                gc.setFill(Color.web("#64748b"));
-                gc.fillText(yLabels[i], 4, y + 4);
+            gc.setFill(Color.WHITE);
+            gc.fillRect(left, top, plotWidth, plotHeight);
+            if (known && progress > 0) {
+                gc.setFill(Color.web("#DCEAFF"));
+                gc.fillRect(left, top, plotWidth * progress, plotHeight);
             }
-
-            int numDivisions = 6;
-            for (int i = 0; i <= numDivisions; i++) {
-                double x = leftMargin + (plotW * i / numDivisions);
-                gc.setStroke(Color.color(0.12, 0.16, 0.23, 0.5));
-                gc.strokeLine(x, topMargin, x, topMargin + plotH);
+            gc.setFont(javafx.scene.text.Font.font("Segoe UI", 11));
+            gc.setLineWidth(1);
+            int columns = w < 560 ? 5 : 10;
+            for (int i = 0; i <= columns; i++) {
+                double x = left + plotWidth * i / columns;
+                gc.setStroke(Color.web("#E1E8F2"));
+                gc.strokeLine(x, top, x, bottom);
             }
-
-            double maxSpeedScale = 40.0;
-            for (double s : speedSamples) {
-                if (s > maxSpeedScale) maxSpeedScale = s * 1.2;
-            }
-
-            gc.setStroke(Color.color(0.06, 0.73, 0.51, 0.65));
-            gc.setLineWidth(1.4);
-            for (int i = 0; i < entropySamples.length - 1; i++) {
-                double x1 = leftMargin + (plotW * i / (entropySamples.length - 1));
-                double y1 = topMargin + plotH * (1.0 - Math.min(1.0, speedSamples[i] / maxSpeedScale) * 0.85);
-                double x2 = leftMargin + (plotW * (i + 1) / (entropySamples.length - 1));
-                double y2 = topMargin + plotH * (1.0 - Math.min(1.0, speedSamples[i + 1] / maxSpeedScale) * 0.85);
-                gc.strokeLine(x1, y1, x2, y2);
-            }
-
-            int n = entropySamples.length;
-            double[] xCoords = new double[n];
-            double[] yCoords = new double[n];
-
-            for (int i = 0; i < n; i++) {
-                xCoords[i] = leftMargin + (plotW * i / (n - 1));
-                double ent = entropySamples[i];
-                if (ent <= 0.0001) {
-                    double carrier = Math.sin((i + tickCounter * 0.5) * 0.35) * 3.5;
-                    yCoords[i] = (topMargin + plotH) - 3.5 + carrier;
-                } else {
-                    double norm = Math.min(1.0, ent / 8.0);
-                    yCoords[i] = topMargin + plotH * (1.0 - norm);
+            int rows = h < 190 ? 3 : 5;
+            gc.setTextAlign(javafx.scene.text.TextAlignment.RIGHT);
+            for (int i = 0; i <= rows; i++) {
+                double f = (double)i / rows, y = bottom - plotHeight * f;
+                gc.setStroke(Color.web("#DFE7F2"));
+                gc.strokeLine(left, y, right, y);
+                if (i == 0 || i == rows) {
+                    gc.setFill(Color.web("#50627A"));
+                    gc.fillText(String.format(java.util.Locale.ROOT, "%.0f", ceiling * f), left - 7, y + 4);
                 }
             }
-
-            gc.beginPath();
-            gc.moveTo(xCoords[0], topMargin + plotH);
-            for (int i = 0; i < n; i++) {
-                gc.lineTo(xCoords[i], yCoords[i]);
+            if (!points.isEmpty()) {
+                SpeedPoint first = points.get(0), last = points.get(points.size() - 1);
+                if (points.size() > 1) {
+                    gc.setFill(Color.web("#78A6ED", 0.72));
+                    gc.beginPath();
+                    gc.moveTo(left + first.progress() * plotWidth, bottom);
+                    for (SpeedPoint p : points) {
+                        gc.lineTo(left + p.progress() * plotWidth, bottom - p.speed() / ceiling * plotHeight);
+                    }
+                    gc.lineTo(left + last.progress() * plotWidth, bottom);
+                    gc.closePath();
+                    gc.fill();
+                }
+                gc.setStroke(Color.web("#2259B5"));
+                gc.setFill(Color.web("#2259B5"));
+                gc.setLineWidth(1.8);
+                gc.beginPath();
+                gc.moveTo(left + first.progress() * plotWidth, bottom - first.speed() / ceiling * plotHeight);
+                for (int i = 1; i < points.size(); i++) {
+                    SpeedPoint p = points.get(i);
+                    gc.lineTo(left + p.progress() * plotWidth, bottom - p.speed() / ceiling * plotHeight);
+                }
+                gc.stroke();
+                double lastX = left + last.progress() * plotWidth;
+                double lastY = bottom - last.speed() / ceiling * plotHeight;
+                gc.fillOval(lastX - 2.6, lastY - 2.6, 5.2, 5.2);
+                double guide = bottom - latestSpeed / ceiling * plotHeight;
+                gc.setLineWidth(1);
+                gc.setStroke(Color.web("#71839E"));
+                gc.setLineDashes(4, 3);
+                gc.strokeLine(left, guide, right, guide);
+                gc.setLineDashes();
+                String display = speedText();
+                var label = new javafx.scene.text.Text(display);
+                var font = javafx.scene.text.Font.font("Segoe UI", javafx.scene.text.FontWeight.SEMI_BOLD, 12);
+                label.setFont(font);
+                double textWidth = label.getLayoutBounds().getWidth();
+                double labelY = guide - 7 < top + 14 ? top + 17 : guide - 7;
+                gc.setFill(Color.web("#FFFFFF", 0.96));
+                gc.fillRoundRect(right - textWidth - 17, labelY - 13, textWidth + 12, 18, 6, 6);
+                gc.setFont(font);
+                gc.setFill(Color.web("#172B4A"));
+                gc.setTextAlign(javafx.scene.text.TextAlignment.RIGHT);
+                gc.fillText(display, right - 10, labelY);
+            } else {
+                gc.setFill(Color.web("#50627A"));
+                gc.setTextAlign(javafx.scene.text.TextAlignment.CENTER);
+                gc.fillText("Waiting for measured speed", (left + right) / 2, (top + bottom) / 2);
             }
-            gc.lineTo(xCoords[n - 1], topMargin + plotH);
-            gc.closePath();
-
-            LinearGradient fillGrad = new LinearGradient(0, topMargin, 0, topMargin + plotH, false, CycleMethod.NO_CYCLE,
-                    new Stop(0, Color.color(0.0, 0.9, 1.0, 0.35)),
-                    new Stop(0.8, Color.color(0.0, 0.9, 1.0, 0.08)),
-                    new Stop(1.0, Color.color(0.0, 0.9, 1.0, 0.0)));
-            gc.setFill(fillGrad);
-            gc.fill();
-
-            gc.setStroke(Color.web("#00e5ff"));
-            gc.setLineWidth(2.2);
-            gc.beginPath();
-            gc.moveTo(xCoords[0], yCoords[0]);
-            for (int i = 1; i < n; i++) {
-                gc.lineTo(xCoords[i], yCoords[i]);
-            }
-            gc.stroke();
-
-            double sweepPos = (tickCounter % 180) / 180.0;
-            double sweepX = leftMargin + plotW * sweepPos;
-            gc.setStroke(Color.color(0.0, 0.9, 1.0, 0.35));
-            gc.setLineWidth(1.2);
-            gc.strokeLine(sweepX, topMargin, sweepX, topMargin + plotH);
-
-            double headX = xCoords[n - 1];
-            double headY = yCoords[n - 1];
-            gc.setFill(Color.web("#00e5ff"));
-            gc.fillOval(headX - 4, headY - 4, 8, 8);
-            gc.setFill(Color.WHITE);
-            gc.fillOval(headX - 2, headY - 2, 4, 4);
-
-            gc.setFill(Color.web("#0f172a"));
-            gc.fillRect(0, h - bottomMargin + 2, w, bottomMargin - 2);
-
-            gc.setFill(Color.web("#94a3b8"));
-            gc.fillText(String.format("LIVE DMA STREAM: LBA %,d \u2022 THROUGHPUT: %.1f MB/s \u2022 %s", lastLba, lastSpeed, lastPhase), leftMargin, h - 8);
-
-            String statusEntropy = (lastEntropy <= 0.0001) ?
-                    "0.0000 bits/byte [UNALLOCATED ZERO-FILL BLOCKS \u2014 STREAMING ACTIVE]" :
-                    String.format("%.4f bits/byte [ACTIVE SECTOR PAYLOAD]", lastEntropy);
-
-            gc.setFill(Color.web("#38bdf8"));
-            gc.fillText("ENTROPY: " + statusEntropy, Math.max(leftMargin + 280, w - 460), h - 8);
+            gc.setLineWidth(1);
+            gc.setStroke(Color.web("#C9D6E8"));
+            gc.strokeRect(left, top, plotWidth, plotHeight);
+            gc.setFont(javafx.scene.text.Font.font("Segoe UI", 11));
+            gc.setFill(Color.web("#50627A"));
+            gc.setTextAlign(javafx.scene.text.TextAlignment.LEFT);
+            gc.fillText(known ? "0%" : "Earlier", left, h - 6);
+            gc.setTextAlign(javafx.scene.text.TextAlignment.RIGHT);
+            gc.fillText(known ? (writing ? "100% written" : "100% scanned") : "Latest", right, h - 6);
         }
     }
-}
 
+}

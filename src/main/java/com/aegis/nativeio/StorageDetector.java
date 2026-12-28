@@ -26,14 +26,9 @@ public class StorageDetector {
 
     private static volatile List<StorageDevice> cachedDevices = null;
     private static volatile long lastCacheTime = 0;
-    private static Runnable onHardwareUpdatedCallback = null;
 
     private StorageDetector() {
         // Utility class
-    }
-
-    public static void setOnHardwareUpdated(Runnable callback) {
-        onHardwareUpdatedCallback = callback;
     }
 
     public static synchronized void invalidateCache() {
@@ -120,69 +115,31 @@ public class StorageDetector {
 
             // 1. Volumes lookup map: DriveLetter -> {VolumeName, FileSystem, Size}
             Map<String, VolumeInfo> volumeMap = new HashMap<>();
-            JsonNode volsNode = root.get("vols");
-            if (volsNode != null) {
-                if (volsNode.isArray()) {
-                    for (JsonNode v : volsNode) {
-                        indexVolume(v, volumeMap);
-                    }
-                } else if (volsNode.isObject()) {
-                    indexVolume(volsNode, volumeMap);
-                }
+            for (JsonNode v : asNodeList(root.get("vols"))) {
+                indexVolume(v, volumeMap);
             }
 
             // 2. Partition to Logical Volume map: "Disk #0, Partition #1" -> "C:"
             Map<String, String> partToLogicalMap = new HashMap<>();
-            JsonNode mapsNode = root.get("maps");
-            if (mapsNode != null) {
-                if (mapsNode.isArray()) {
-                    for (JsonNode m : mapsNode) {
-                        String p = m.path("Partition").asText().trim();
-                        String l = m.path("Logical").asText().trim();
-                        if (!p.isEmpty() && !l.isEmpty()) {
-                            partToLogicalMap.put(p, l);
-                        }
-                    }
-                } else if (mapsNode.isObject()) {
-                    String p = mapsNode.path("Partition").asText().trim();
-                    String l = mapsNode.path("Logical").asText().trim();
-                    if (!p.isEmpty() && !l.isEmpty()) {
-                        partToLogicalMap.put(p, l);
-                    }
+            for (JsonNode m : asNodeList(root.get("maps"))) {
+                String p = m.path("Partition").asText().trim();
+                String l = m.path("Logical").asText().trim();
+                if (!p.isEmpty() && !l.isEmpty()) {
+                    partToLogicalMap.put(p, l);
                 }
             }
 
             // 3. Partitions grouped by DiskIndex: diskIndex -> List of partition nodes
             Map<Integer, List<JsonNode>> partsByDisk = new LinkedHashMap<>();
-            JsonNode partsNode = root.get("parts");
-            if (partsNode != null) {
-                if (partsNode.isArray()) {
-                    for (JsonNode p : partsNode) {
-                        int diskIdx = p.path("DiskIndex").asInt(-1);
-                        if (diskIdx >= 0) {
-                            partsByDisk.computeIfAbsent(diskIdx, k -> new ArrayList<>()).add(p);
-                        }
-                    }
-                } else if (partsNode.isObject()) {
-                    int diskIdx = partsNode.path("DiskIndex").asInt(-1);
-                    if (diskIdx >= 0) {
-                        partsByDisk.computeIfAbsent(diskIdx, k -> new ArrayList<>()).add(partsNode);
-                    }
+            for (JsonNode p : asNodeList(root.get("parts"))) {
+                int diskIdx = p.path("DiskIndex").asInt(-1);
+                if (diskIdx >= 0) {
+                    partsByDisk.computeIfAbsent(diskIdx, k -> new ArrayList<>()).add(p);
                 }
             }
 
             // 4. Physical disks
-            List<JsonNode> diskNodes = new ArrayList<>();
-            JsonNode disksNode = root.get("disks");
-            if (disksNode != null) {
-                if (disksNode.isArray()) {
-                    for (JsonNode d : disksNode) {
-                        diskNodes.add(d);
-                    }
-                } else if (disksNode.isObject()) {
-                    diskNodes.add(disksNode);
-                }
-            }
+            List<JsonNode> diskNodes = asNodeList(root.get("disks"));
 
             // Build hierarchical output
             Set<String> placedDriveLetters = new HashSet<>();
@@ -276,27 +233,22 @@ public class StorageDetector {
                         devices.add(volDev);
                     } else if (partSize > 0) {
                         // Non-lettered OEM, EFI, or Recovery partition
+                        String lowerType = partType.toLowerCase();
                         String label;
-                        String fs = "RAW";
+                        String fs;
 
-                        if (partType.toLowerCase().contains("system") || (partSize > 250_000_000L && partSize < 280_000_000L && partIndex == 0)) {
-                            label = "SYSTEM";
+                        if (lowerType.contains("system") || lowerType.contains("efi")) {
+                            label = "EFI System Partition";
                             fs = "FAT32";
-                        } else if (partType.toLowerCase().contains("reserved") || partSize <= 33_554_432L) {
-                            label = "Microsoft reserved partition";
+                        } else if (lowerType.contains("reserved")) {
+                            label = "Microsoft Reserved Partition";
                             fs = "RAW";
-                        } else if (partSize > 20_000_000_000L) {
-                            label = "RESTORE";
-                            fs = "NTFS";
-                        } else if (partSize > 250_000_000L && partSize < 280_000_000L) {
-                            label = "MYASUS";
-                            fs = "FAT32";
-                        } else if (partSize > 800_000_000L && partSize < 1_200_000_000L) {
-                            label = "Untitled";
+                        } else if (lowerType.contains("recovery")) {
+                            label = "Recovery Partition";
                             fs = "NTFS";
                         } else {
                             label = "Partition " + (partIndex + 1);
-                            fs = "NTFS";
+                            fs = partSize <= 33_554_432L ? "RAW" : "NTFS";
                         }
 
                         StorageDevice oemPart = new StorageDevice(
@@ -350,11 +302,22 @@ public class StorageDetector {
         return devices;
     }
 
+    private static List<JsonNode> asNodeList(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return Collections.emptyList();
+        }
+        if (node.isArray()) {
+            List<JsonNode> list = new ArrayList<>(node.size());
+            node.forEach(list::add);
+            return list;
+        }
+        return node.isObject() ? Collections.singletonList(node) : Collections.emptyList();
+    }
+
     private static void indexVolume(JsonNode v, Map<String, VolumeInfo> volumeMap) {
         String letter = v.path("DeviceID").asText().replaceAll("[:\\\\]", "").toUpperCase().trim();
         if (!letter.isEmpty()) {
             VolumeInfo info = new VolumeInfo();
-            info.letter = letter;
             info.label = v.path("VolumeName").asText().trim();
             info.fileSystem = v.path("FileSystem").asText().trim();
             info.size = v.path("Size").asLong(0L);
@@ -363,7 +326,6 @@ public class StorageDetector {
     }
 
     private static class VolumeInfo {
-        String letter;
         String label;
         String fileSystem;
         long size;

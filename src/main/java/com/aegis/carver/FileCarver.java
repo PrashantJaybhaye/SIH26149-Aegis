@@ -36,13 +36,13 @@ public class FileCarver {
         // Utility class
     }
 
-    public static List<CarvedFile> carveDevice(String sourcePath, File outputDir) {
+    public static List<CarvedFile> carveDevice(String sourcePath, File outputDir) throws IOException {
         return carveDevice(sourcePath, outputDir, null);
     }
 
     /**
      * Normalizes a storage path into a valid Win32 device block handle.
-     * (e.g. "E:\" or "E:" -> "\\.\PhysicalDriveX" or "\\.\E:").
+     * (e.g. "E:\" or "E:" -> "\\.\E:").
      */
     public static String normalizeDevicePath(String sourcePath) {
         if (sourcePath == null || sourcePath.trim().isEmpty()) {
@@ -59,12 +59,7 @@ public class FileCarver {
         }
 
         if (path.matches("^[a-zA-Z]:\\\\?$")) {
-            String letter = path.substring(0, 1).toUpperCase();
-            String phys = queryPhysicalDriveNumber(letter);
-            if (phys != null && !phys.isEmpty()) {
-                return "\\\\.\\PhysicalDrive" + phys;
-            }
-            return "\\\\.\\" + letter + ":";
+            return "\\\\.\\" + Character.toUpperCase(path.charAt(0)) + ":";
         }
 
         if (path.matches("^\\\\\\\\\\.\\\\[a-zA-Z]:\\\\$")) {
@@ -74,70 +69,29 @@ public class FileCarver {
         return path;
     }
 
-    private static String queryPhysicalDriveNumber(String driveLetter) {
-        try {
-            Process proc = new ProcessBuilder(
-                    "powershell", "-NoProfile", "-Command",
-                    "(Get-Partition -DriveLetter " + driveLetter + ").DiskNumber"
-            ).start();
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
-                String line = reader.readLine();
-                proc.waitFor();
-                if (line != null && !line.trim().isEmpty() && !line.contains("Error")) {
-                    return line.trim();
-                }
-            }
-        } catch (Exception ignored) {}
-        return null;
-    }
-
-    private static String getFallbackVolumePath(String sourcePath) {
-        if (sourcePath == null) return null;
-        String p = sourcePath.trim();
-        if (p.length() >= 2 && p.charAt(1) == ':') {
-            return "\\\\.\\" + Character.toUpperCase(p.charAt(0)) + ":";
-        }
-        return null;
-    }
-
     /**
-     * Carves raw sector stream or disk image file for deleted files with live Phase progression and Entropy.
+     * Carves supported file signatures from raw sectors; I/O failures are reported to the caller.
      */
-    public static List<CarvedFile> carveDevice(String sourcePath, File outputDir, CarverProgressListener listener) {
+    public static List<CarvedFile> carveDevice(String sourcePath, File outputDir, CarverProgressListener listener) throws IOException {
         List<CarvedFile> carvedFiles = new ArrayList<>();
-        if (!outputDir.exists()) {
-            outputDir.mkdirs();
-        }
-
         List<FileSignature> signatures = FileSignature.getStandardForensicSignatures();
+        boolean[] validFirstBytes = buildFirstByteLookup(signatures);
         String targetPath = normalizeDevicePath(sourcePath);
-        RandomAccessFile rawDisk = null;
-        FileChannel channel = null;
+        if (targetPath == null || targetPath.isBlank()) throw new IOException("No scan source selected.");
 
-        try {
-            try {
-                rawDisk = new RandomAccessFile(targetPath, "r");
-                channel = rawDisk.getChannel();
-            } catch (Exception primaryEx) {
-                String alt = getFallbackVolumePath(sourcePath);
-                if (alt != null && !alt.equalsIgnoreCase(targetPath)) {
-                    rawDisk = new RandomAccessFile(alt, "r");
-                    channel = rawDisk.getChannel();
-                    targetPath = alt;
-                } else {
-                    throw primaryEx;
-                }
-            }
-
-            long totalBytes = determineTotalBytes(channel, rawDisk, sourcePath);
+        try (RandomAccessFile rawDisk = new RandomAccessFile(targetPath, "r")) {
+            Files.createDirectories(outputDir.toPath());
+            FileChannel channel = rawDisk.getChannel();
+            long totalBytes = determineTotalBytes(channel);
             long currentPosition = 0;
             byte[] scanBuffer = new byte[STREAM_CHUNK_SIZE];
 
             int fileCount = 0;
-            boolean reachedEof = false;
+            boolean readAny = false;
             long totalSectors = (totalBytes != Long.MAX_VALUE && totalBytes > 0) ? (totalBytes / SECTOR_SIZE) : 0;
 
-            while (!reachedEof && (totalBytes == Long.MAX_VALUE || currentPosition < totalBytes)) {
+            while (!Thread.currentThread().isInterrupted()
+                    && (totalBytes == Long.MAX_VALUE || currentPosition < totalBytes)) {
                 int bytesToScan = scanBuffer.length;
                 if (totalBytes != Long.MAX_VALUE && totalBytes - currentPosition < bytesToScan) {
                     bytesToScan = (int) (totalBytes - currentPosition);
@@ -148,29 +102,23 @@ public class FileCarver {
                 if (bytesToScan <= 0) break;
 
                 ByteBuffer buffer = ByteBuffer.wrap(scanBuffer, 0, bytesToScan);
-                int bytesRead;
-                try {
-                    bytesRead = channel.read(buffer, currentPosition);
-                } catch (Exception e) {
-                    reachedEof = true;
-                    break;
-                }
-
+                int bytesRead = channel.read(buffer, currentPosition);
                 if (bytesRead <= 0) {
-                    reachedEof = true;
+                    if (!readAny || totalBytes != Long.MAX_VALUE) {
+                        throw new IOException("The source stopped responding before the scan finished.");
+                    }
                     break;
                 }
+                readAny = true;
 
                 String currentPhase = determineScanPhase(totalBytes, currentPosition);
                 double chunkEntropy = EntropyCalculator.calculatePeakBlockEntropy(scanBuffer, bytesRead, 16384);
                 long currentSector = currentPosition / SECTOR_SIZE;
 
                 // Sector-aligned signature scan
-                for (int i = 0; i < bytesRead - 16; i += SECTOR_SIZE) {
-                    byte b0 = scanBuffer[i];
-                    // Fast pre-filter for known signature header magic bytes
-                    if (b0 != (byte) 0xFF && b0 != 0x25 && b0 != (byte) 0x89 && b0 != 0x50 &&
-                        b0 != 0x00 && b0 != 0x52 && b0 != 0x49 && b0 != 0x37 && b0 != 0x53) {
+                for (int i = 0; i < bytesRead - 16 && !Thread.currentThread().isInterrupted(); i += SECTOR_SIZE) {
+                    int b0 = scanBuffer[i] & 0xFF;
+                    if (!validFirstBytes[b0]) {
                         continue;
                     }
 
@@ -189,7 +137,8 @@ public class FileCarver {
                                 }
                                 long sectorsToSkip = carved.getLengthBytes() / SECTOR_SIZE;
                                 if (sectorsToSkip > 1) {
-                                    i += (int) (sectorsToSkip - 1) * SECTOR_SIZE;
+                                    long skipBytes = (sectorsToSkip - 1) * SECTOR_SIZE;
+                                    i = (int) Math.min(bytesRead, i + skipBytes);
                                 }
                             }
                         }
@@ -197,13 +146,15 @@ public class FileCarver {
                 }
 
                 if (totalBytes != Long.MAX_VALUE && currentPosition + bytesRead >= totalBytes) {
-                    reachedEof = true;
                     break;
                 }
 
                 long nextPos = currentPosition + bytesRead - OVERLAP_BUFFER_SIZE;
                 long advancedPos = (nextPos / SECTOR_SIZE) * SECTOR_SIZE;
                 if (advancedPos <= currentPosition) {
+                    if (totalBytes != Long.MAX_VALUE && totalBytes - currentPosition - bytesRead >= SECTOR_SIZE) {
+                        throw new IOException("Reading the source ended before its reported size.");
+                    }
                     break;
                 }
                 currentPosition = advancedPos;
@@ -214,53 +165,31 @@ public class FileCarver {
                 }
             }
 
-            if (listener != null && totalBytes > 0 && totalBytes != Long.MAX_VALUE) {
-                listener.onProgress("Phase 4/4: Forensic Manifest Complete & Sealed",
-                        totalSectors, totalSectors, totalBytes, totalBytes, fileCount, 0.0, null);
+            if (Thread.currentThread().isInterrupted()) {
+                throw new java.io.InterruptedIOException("Scan stopped.");
             }
-
-        } catch (Exception e) {
-            System.err.println("Direct block handle notification (" + e.getMessage() + "). Initiating volume survey fallback...");
-            String driveRoot = extractDriveRoot(sourcePath);
-            if (driveRoot != null) {
-                carveFromDriveFilesystem(new File(driveRoot), outputDir, carvedFiles, listener);
+            if (!readAny) throw new IOException("The source contains no readable sectors.");
+            if (listener != null && totalBytes != Long.MAX_VALUE) {
+                listener.onProgress("Scan complete", totalSectors, totalSectors, totalBytes, totalBytes, fileCount, 0.0, null);
             }
-        } finally {
-            closeSilently(channel);
-            closeSilently(rawDisk);
         }
-
         return carvedFiles;
     }
 
-    private static long determineTotalBytes(FileChannel channel, RandomAccessFile rawDisk, String sourcePath) {
-        long totalBytes = -1;
+    private static long determineTotalBytes(FileChannel channel) {
         try {
-            totalBytes = channel.size();
-        } catch (Exception e) {
-            try {
-                totalBytes = rawDisk.length();
-            } catch (Throwable ignored) {}
+            long size = channel.size();
+            return size > 0 ? size : Long.MAX_VALUE;
+        } catch (IOException unavailable) {
+            return Long.MAX_VALUE;
         }
-
-        if (totalBytes <= 0) {
-            String driveRoot = extractDriveRoot(sourcePath);
-            if (driveRoot != null) {
-                File df = new File(driveRoot);
-                if (df.getTotalSpace() > 0) {
-                    totalBytes = df.getTotalSpace();
-                }
-            }
-        }
-
-        return totalBytes > 0 ? totalBytes : Long.MAX_VALUE;
     }
 
     private static String determineScanPhase(long totalBytes, long currentPosition) {
         if (totalBytes > 0 && totalBytes != Long.MAX_VALUE) {
             double scanRatio = (double) currentPosition / totalBytes;
             if (scanRatio < 0.08) {
-                return "Phase 1/4: Partition & File System Structure Analysis";
+                return "Phase 1/4: Starting raw signature scan";
             } else if (scanRatio < 0.22) {
                 return "Phase 2/4: Fast Scan — Master File Table & Directory Clusters";
             } else if (scanRatio < 0.85) {
@@ -276,7 +205,7 @@ public class FileCarver {
             }
         } else {
             if (currentPosition < 10L * 1024L * 1024L) {
-                return "Phase 1/4: Partition & File System Structure Analysis";
+                return "Phase 1/4: Starting raw signature scan";
             } else if (currentPosition < 50L * 1024L * 1024L) {
                 return "Phase 2/4: Fast Scan — Directory Clusters";
             } else {
@@ -285,161 +214,153 @@ public class FileCarver {
         }
     }
 
-    private static String extractDriveRoot(String path) {
-        if (path == null) return null;
-        String p = path.trim();
-        if (p.length() >= 2 && p.charAt(1) == ':') {
-            return p.substring(0, 2).toUpperCase() + "\\";
-        }
-        if (p.startsWith("\\\\.\\") && p.length() >= 5 && p.charAt(5) == ':') {
-            return p.substring(4, 6).toUpperCase() + "\\";
-        }
-        return null;
-    }
-
-    private static void carveFromDriveFilesystem(File driveRoot, File outputDir, List<CarvedFile> carvedFiles, CarverProgressListener listener) {
-        if (!driveRoot.exists() || !driveRoot.isDirectory()) return;
-
-        List<File> files = new ArrayList<>();
-        collectFiles(driveRoot, files, 0);
-
-        long totalBytes = driveRoot.getTotalSpace();
-        long totalSectors = totalBytes > 0 ? (totalBytes / SECTOR_SIZE) : 0;
-        long scannedBytes = 0;
-        int count = carvedFiles.size();
-
-        for (File f : files) {
-            try {
-                scannedBytes += f.length();
-                double entropy = 6.8;
-                byte[] sample = new byte[(int) Math.min(f.length(), 4096)];
-                try (FileInputStream fis = new FileInputStream(f)) {
-                    int r = fis.read(sample);
-                    if (r > 0) {
-                        entropy = EntropyCalculator.calculateShannonEntropy(sample, r);
-                    }
-                }
-
-                String ext = getFileExtension(f.getName());
-                String id = String.format("CARVE_%04d", count + 1);
-                String sha256 = HashUtil.calculateSHA256(f);
-
-                File outFile = new File(outputDir, id + "_RECOVERED_" + f.getName());
-                Files.copy(f.toPath(), outFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-
-                long currentSec = scannedBytes / SECTOR_SIZE;
-                CarvedFile cf = new CarvedFile(
-                        id, ext.replace(".", "").toUpperCase() + " File", ext,
-                        currentSec, scannedBytes, f.length(),
-                        0.98, sha256, true
-                );
-                cf.setOutputFilePath(outFile.getAbsolutePath());
-                carvedFiles.add(cf);
-                count++;
-
-                if (listener != null) {
-                    listener.onProgress("Phase 2/3: Deep Volume File Analysis & Extraction",
-                            currentSec, totalSectors, scannedBytes, totalBytes, count, entropy, cf);
-                }
-            } catch (Throwable ignored) {}
-        }
-
-        if (listener != null) {
-            listener.onProgress("Phase 3/3: Signature Verification & Forensic Manifest Construction",
-                    totalSectors, totalSectors, totalBytes, totalBytes, count, 0.0, null);
-        }
-    }
-
-    private static void collectFiles(File dir, List<File> list, int depth) {
-        if (depth > 4 || list.size() >= 100) return;
-        try {
-            File[] files = dir.listFiles();
-            if (files != null) {
-                for (File f : files) {
-                    if (f.isFile() && f.length() > 0 && f.length() < 100 * 1024 * 1024) {
-                        list.add(f);
-                        if (list.size() >= 100) return;
-                    } else if (f.isDirectory() && !f.isHidden() && !f.getName().startsWith("$")) {
-                        collectFiles(f, list, depth + 1);
-                    }
-                }
+    private static boolean[] buildFirstByteLookup(List<FileSignature> signatures) {
+        boolean[] lookup = new boolean[256];
+        for (FileSignature sig : signatures) {
+            byte[] magic = sig.getHeaderMagic();
+            if (magic != null && magic.length > 0) {
+                lookup[magic[0] & 0xFF] = true;
             }
-        } catch (Exception ignored) {}
+        }
+        return lookup;
     }
 
-    private static String getFileExtension(String name) {
-        int dot = name.lastIndexOf(".");
-        return dot != -1 ? name.substring(dot).toLowerCase() : ".bin";
+    /**
+     * Generates a 10 MB synthetic raw forensic disk image containing embedded sample evidence
+     * (JPEG, PDF, ZIP, MP3, MP4, SQLite DB) for safe demonstrations and verification.
+     */
+    public static File generateSyntheticEvidenceDisk(File targetFile) throws IOException {
+        byte[] mockDisk = new byte[10 * 1024 * 1024];
+
+        // 1. Real, locally generated JPEG (sector 100). Preview can decode the carved bytes.
+        var demoImage = new java.awt.image.BufferedImage(480, 260, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        var graphics = demoImage.createGraphics();
+        try {
+            graphics.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING,
+                    java.awt.RenderingHints.VALUE_ANTIALIAS_ON);
+            graphics.setColor(new java.awt.Color(20, 43, 73));
+            graphics.fillRect(0, 0, 480, 260);
+            graphics.setColor(new java.awt.Color(38, 114, 201));
+            graphics.fillRoundRect(28, 30, 424, 200, 24, 24);
+            graphics.setColor(java.awt.Color.WHITE);
+            graphics.setFont(new java.awt.Font(java.awt.Font.SANS_SERIF, java.awt.Font.BOLD, 33));
+            graphics.drawString("AEGIS Sample Disk", 55, 127);
+            graphics.setFont(new java.awt.Font(java.awt.Font.SANS_SERIF, java.awt.Font.PLAIN, 20));
+            graphics.drawString("Recovered image preview", 55, 165);
+        } finally {
+            graphics.dispose();
+        }
+        var jpeg = new ByteArrayOutputStream();
+        if (!javax.imageio.ImageIO.write(demoImage, "jpeg", jpeg)) {
+            throw new IOException("JPEG encoder unavailable for Sample Disk.");
+        }
+        int jpegOffset = 100 * SECTOR_SIZE;
+        byte[] jpegBytes = jpeg.toByteArray();
+        if (jpegBytes.length > 400 * SECTOR_SIZE) throw new IOException("Sample JPEG exceeds its disk image slot.");
+        System.arraycopy(jpegBytes, 0, mockDisk, jpegOffset, jpegBytes.length);
+
+        // 2. PDF Document (sector 500)
+        byte[] pdfHeader = "%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] pdfFooter = "%%EOF\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        int pdfOffset = 500 * SECTOR_SIZE;
+        System.arraycopy(pdfHeader, 0, mockDisk, pdfOffset, pdfHeader.length);
+        System.arraycopy(pdfFooter, 0, mockDisk, pdfOffset + 2048, pdfFooter.length);
+
+        // 3. ZIP Archive (sector 1200)
+        byte[] zipHeader = new byte[]{0x50, 0x4B, 0x03, 0x04};
+        byte[] zipFooter = new byte[]{0x50, 0x4B, 0x05, 0x06};
+        int zipOffset = 1200 * SECTOR_SIZE;
+        System.arraycopy(zipHeader, 0, mockDisk, zipOffset, zipHeader.length);
+        System.arraycopy(zipFooter, 0, mockDisk, zipOffset + 1500, zipFooter.length);
+
+        // 4. MP3 Audio (sector 2000)
+        byte[] mp3Header = new byte[]{0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x76};
+        System.arraycopy(mp3Header, 0, mockDisk, 2000 * SECTOR_SIZE, mp3Header.length);
+
+        // 5. MP4 Video (sector 3000)
+        byte[] mp4Header = new byte[]{0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70};
+        System.arraycopy(mp4Header, 0, mockDisk, 3000 * SECTOR_SIZE, mp4Header.length);
+
+        // 6. SQLite Database (sector 4000)
+        byte[] dbHeader = "SQLite format 3\000".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        System.arraycopy(dbHeader, 0, mockDisk, 4000 * SECTOR_SIZE, dbHeader.length);
+
+        File parent = targetFile.getParentFile();
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs();
+        }
+        try (FileOutputStream fos = new FileOutputStream(targetFile)) {
+            fos.write(mockDisk);
+        }
+        return targetFile;
     }
 
     private static CarvedFile extractFilePayload(FileChannel channel, long startOffset, long startLba,
-                                                FileSignature sig, File outputDir, int count) {
+                                            FileSignature sig, File outputDir, int count) throws IOException {
+        long maxRead = sig.getMaxSizeBytes();
         try {
-            long maxRead = sig.getMaxSizeBytes();
-            try {
-                long chanSize = channel.size();
-                if (chanSize > startOffset) {
-                    maxRead = Math.min(maxRead, chanSize - startOffset);
-                }
-            } catch (Throwable ignored) {}
-
-            byte[] payload = new byte[(int) maxRead];
-            ByteBuffer buf = ByteBuffer.wrap(payload);
-            int read = channel.read(buf, startOffset);
-
-            int footerOffset = -1;
-            if (sig.getFooterMagic() != null) {
-                footerOffset = sig.getExtension().equalsIgnoreCase(".pdf") ?
-                        findLastByteSequence(payload, read, sig.getFooterMagic()) :
-                        findByteSequence(payload, read, sig.getFooterMagic());
+            long chanSize = channel.size();
+            if (chanSize > startOffset) {
+                maxRead = Math.min(maxRead, chanSize - startOffset);
             }
+        } catch (Throwable ignored) {}
 
-            int extractedLength;
-            boolean isIntact = false;
+        byte[] payload = new byte[(int) maxRead];
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        int read = channel.read(buf, startOffset);
+        if (read <= 0) throw new IOException("A detected file could not be read from the source.");
 
-            if (footerOffset != -1) {
-                extractedLength = footerOffset + sig.getFooterMagic().length;
-                isIntact = true;
-            } else {
-                extractedLength = (int) Math.min(read, 256 * 1024);
-                if (sig.getFooterMagic() == null && read > 512) {
-                    isIntact = true;
-                }
-            }
-
-            byte[] finalFileBytes = new byte[extractedLength];
-            System.arraycopy(payload, 0, finalFileBytes, 0, extractedLength);
-
-            String extractedTitle = extractDocumentTitle(sig, finalFileBytes, isIntact);
-
-            String sha256 = HashUtil.calculateSHA256(finalFileBytes);
-            double entropy = EntropyCalculator.calculateShannonEntropy(finalFileBytes, finalFileBytes.length);
-            double confidence = isIntact ? 0.98 : 0.45;
-            if (entropy > 2.0 && entropy < 7.95 && isIntact) {
-                confidence = 0.99;
-            }
-
-            String statusPrefix = isIntact ? "INTACT" : "FRAGMENTED";
-            String id = String.format("CARVE_%04d", count);
-            String titlePart = (extractedTitle != null && !extractedTitle.isEmpty()) ?
-                    extractedTitle : sig.getName().replace(" ", "_");
-            String fileName = id + "_" + statusPrefix + "_" + titlePart + sig.getExtension();
-            File outFile = new File(outputDir, fileName);
-
-            try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                fos.write(finalFileBytes);
-            }
-
-            CarvedFile carved = new CarvedFile(
-                    id, sig.getName(), sig.getExtension(), startLba, startOffset,
-                    extractedLength, Math.min(confidence, 0.99), sha256, isIntact
-            );
-            carved.setOutputFilePath(outFile.getAbsolutePath());
-            return carved;
-
-        } catch (Exception e) {
-            return null;
+        int footerOffset = -1;
+        if (sig.getFooterMagic() != null) {
+            footerOffset = sig.getExtension().equalsIgnoreCase(".pdf") ?
+                    findLastByteSequence(payload, read, sig.getFooterMagic()) :
+                    findByteSequence(payload, read, sig.getFooterMagic());
         }
+
+        int extractedLength;
+        boolean isIntact = false;
+
+        if (footerOffset != -1) {
+            extractedLength = footerOffset + sig.getFooterMagic().length;
+            isIntact = true;
+        } else {
+            extractedLength = (int) Math.min(read, 256 * 1024);
+            if (sig.getFooterMagic() == null && read > 512) {
+                isIntact = true;
+            }
+        }
+
+        byte[] finalFileBytes = new byte[extractedLength];
+        System.arraycopy(payload, 0, finalFileBytes, 0, extractedLength);
+
+        String extractedTitle = extractDocumentTitle(sig, finalFileBytes, isIntact);
+
+        String sha256 = HashUtil.calculateSHA256(finalFileBytes);
+        double entropy = EntropyCalculator.calculateShannonEntropy(finalFileBytes, finalFileBytes.length);
+        double confidence = isIntact ? 0.98 : 0.45;
+        if (entropy > 2.0 && entropy < 7.95 && isIntact) {
+            confidence = 0.99;
+        }
+
+        String statusPrefix = isIntact ? "INTACT" : "FRAGMENTED";
+        String id = String.format("CARVE_%04d", count);
+        String rawTitlePart = (extractedTitle != null && !extractedTitle.isEmpty()) ?
+                extractedTitle : sig.getName();
+        String titlePart = rawTitlePart.replaceAll("[^a-zA-Z0-9_\\-\\.]", "_").replaceAll("_+", "_");
+        String fileName = id + "_" + statusPrefix + "_" + titlePart + sig.getExtension();
+        File outFile = new File(outputDir, fileName);
+
+        try (FileOutputStream fos = new FileOutputStream(outFile)) {
+            fos.write(finalFileBytes);
+        }
+
+        CarvedFile carved = new CarvedFile(
+                id, sig.getName(), sig.getExtension(), startLba, startOffset,
+                extractedLength, Math.min(confidence, 0.99), sha256, isIntact
+        );
+        carved.setOutputFilePath(outFile.getAbsolutePath());
+        return carved;
+
     }
 
     private static String extractDocumentTitle(FileSignature sig, byte[] bytes, boolean isIntact) {
@@ -464,11 +385,13 @@ public class FileCarver {
             int titleIdx = payloadStr.indexOf("/Title");
             if (titleIdx != -1) {
                 int openParen = payloadStr.indexOf("(", titleIdx);
-                int closeParen = payloadStr.indexOf(")", openParen);
-                if (openParen != -1 && closeParen > openParen) {
-                    String rawTitle = payloadStr.substring(openParen + 1, closeParen).trim();
-                    if (!rawTitle.isEmpty()) {
-                        extractedTitle = rawTitle.replaceAll("[^a-zA-Z0-9_\\-\\.]", "_").replaceAll("_+", "_");
+                if (openParen != -1) {
+                    int closeParen = payloadStr.indexOf(")", openParen + 1);
+                    if (closeParen > openParen) {
+                        String rawTitle = payloadStr.substring(openParen + 1, closeParen).trim();
+                        if (!rawTitle.isEmpty()) {
+                            extractedTitle = rawTitle.replaceAll("[^a-zA-Z0-9_\\-\\.]", "_").replaceAll("_+", "_");
+                        }
                     }
                 }
             }
@@ -500,11 +423,4 @@ public class FileCarver {
         return -1;
     }
 
-    private static void closeSilently(Closeable closeable) {
-        if (closeable != null) {
-            try {
-                closeable.close();
-            } catch (Throwable ignored) {}
-        }
-    }
 }
